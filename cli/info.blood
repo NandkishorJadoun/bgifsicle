@@ -17,8 +17,33 @@ priv fn disposal_name(d: u8) -> str {
     }
 }
 
-/// Formats GIF metadata in the style of `gifsicle 1.96 --info`.
-pub fn format_info(path: str, gif: bgifsicle.gif.GifFile) -> str {
+priv fn format_comment_escaped(ext: bgifsicle.gif.ExtensionBlock) -> str {
+    let raw = ext.payload()
+    let out = ""
+    for b in raw {
+        if b == 0x5Cu8 { // '\\'
+            out.push("\\\\")
+        } else if b == 0x0Au8 { // '\n'
+            out.push("\\n")
+        } else if b == 0x0Du8 { // '\r'
+            out.push("\\r")
+        } else if b == 0x09u8 { // '\t'
+            out.push("\\t")
+        } else if b < 0x20u8 || b >= 0x7Fu8 {
+            let d2 = (b >> 6) & 0x03u8
+            let d1 = (b >> 3) & 0x07u8
+            let d0 = b & 0x07u8
+            out.push("\\$d2$d1$d0")
+        } else {
+            let buf: Vec<u8> = [b]
+            out.push(std.text.from_utf8_lossy(buf))
+        }
+    }
+    out
+}
+
+/// Formats GIF metadata in the style of `gifsicle 1.96 --info`, honoring selected frame indices.
+pub fn format_info(path: str, gif: bgifsicle.gif.GifFile, selected: [u64]) -> str {
     let out = ""
     let count = gif.frames.len()
     let word = if count == 1 { "image" } else { "images" }
@@ -31,20 +56,38 @@ pub fn format_info(path: str, gif: bgifsicle.gif.GifFile) -> str {
         out.push("  background ${gif.screen.bg_color_index}\n")
     }
 
+    for ext in gif.trailing_extensions {
+        if ext.is_comment() {
+            let text = format_comment_escaped(ext)
+            out.push("  end comment $text\n")
+        }
+    }
+
     match gif.loop_count {
         .Forever => out.push("  loop forever\n"),
         .Count(n) => out.push("  loop count $n\n"),
         .None => {},
     }
 
-    for i in 0..count {
-        let f = gif.frames[i]
+    let ext_count: u64 = 0
+    for f in gif.frames {
         for ext in f.leading_extensions {
-            if ext.is_comment() {
-                let text = bgifsicle.gif.format_extension_text(ext)
-                out.push("  + comment: $text\n")
+            if !ext.is_comment() {
+                ext_count = ext_count + 1
             }
         }
+    }
+    for ext in gif.trailing_extensions {
+        if !ext.is_comment() {
+            ext_count = ext_count + 1
+        }
+    }
+    if ext_count > 0 {
+        out.push("  extensions $ext_count\n")
+    }
+
+    for i in selected {
+        let f = gif.frames[i]
         out.push("  + image #$i ${f.width}x${f.height}")
         if f.left != 0 || f.top != 0 {
             out.push(" at ${f.left},${f.top}")
@@ -58,6 +101,13 @@ pub fn format_info(path: str, gif: bgifsicle.gif.GifFile) -> str {
             }
         }
         out.push("\n")
+
+        for ext in f.leading_extensions {
+            if ext.is_comment() {
+                let text = format_comment_escaped(ext)
+                out.push("    comment $text\n")
+            }
+        }
 
         if f.local_color_table is .Some(lct) {
             out.push("    local color table [${lct.len()}]\n")
@@ -79,13 +129,6 @@ pub fn format_info(path: str, gif: bgifsicle.gif.GifFile) -> str {
         }
     }
 
-    for ext in gif.trailing_extensions {
-        if ext.is_comment() {
-            let text = bgifsicle.gif.format_extension_text(ext)
-            out.push("  + comment: $text\n")
-        }
-    }
-
     out
 }
 
@@ -94,4 +137,9 @@ test "format_delay_sec formats centiseconds" {
     assert format_delay_sec(5u16) == "0.05s"
     assert format_delay_sec(10u16) == "0.10s"
     assert format_delay_sec(125u16) == "1.25s"
+}
+
+test "format_comment_escaped matches gifsicle 1.96" {
+    let ext = bgifsicle.gif.make_comment_extension("a\nb\tc\\d\r\x01")
+    assert format_comment_escaped(ext) == "a\\nb\\tc\\\\d\\r\\001"
 }

@@ -100,14 +100,176 @@ priv fn clone_frame(f: bgifsicle.gif.Frame) -> bgifsicle.gif.Frame {
     }
 }
 
-priv fn strip_comments(exts: [bgifsicle.gif.ExtensionBlock]) -> Vec<bgifsicle.gif.ExtensionBlock> {
+priv fn is_name_extension(ext: bgifsicle.gif.ExtensionBlock) -> bool {
+    if ext.label != 0xFFu8 || ext.sub_blocks.is_empty() {
+        return false
+    }
+    let id = ext.sub_blocks[0].view_of()
+    id.len() >= 8 && id[0..8] == b"GIFSICLE"
+}
+
+priv fn should_keep_extension(ext: bgifsicle.gif.ExtensionBlock, opts: Options) -> bool {
+    if opts.clear_comments && ext.is_comment() {
+        return false
+    }
+    if opts.clear_extensions && !ext.is_comment() {
+        return false
+    }
+    if opts.clear_names && is_name_extension(ext) {
+        return false
+    }
+    true
+}
+
+priv fn filter_extensions(exts: [bgifsicle.gif.ExtensionBlock], opts: Options) -> Vec<bgifsicle.gif.ExtensionBlock> {
     let out: Vec<bgifsicle.gif.ExtensionBlock> = []
     for e in exts {
-        if !e.is_comment() {
+        if should_keep_extension(e, opts) {
             out.push(clone_extension(e))
         }
     }
     out
+}
+
+priv fn resolve_color_in_table(ct: bgifsicle.gif.ColorTable, spec: ColorSpec, label: str) -> u8 fails { CliError } {
+    let n = ct.len()
+    if n == 0 {
+        fail CliError { msg: "$label: color table is empty" }
+    }
+    match spec {
+        .Index(idx) => {
+            if idx.to_u64() >= n {
+                fail CliError { msg: "$label: color index $idx out of range (0..${n - 1})" }
+            }
+            idx
+        },
+        .Rgb { r, g, b } => {
+            let best_idx: u64 = 0
+            let best_dist: i64 = 1_000_000_000i64
+            for i in 0..n {
+                let c = ct.colors[i]
+                if c.r == r && c.g == g && c.b == b {
+                    return i.to_u8()
+                }
+                let dr = c.r.to_i64() - r.to_i64()
+                let dg = c.g.to_i64() - g.to_i64()
+                let db = c.b.to_i64() - b.to_i64()
+                let dist = dr * dr + dg * dg + db * db
+                if dist < best_dist {
+                    best_dist = dist
+                    best_idx = i
+                }
+            }
+            best_idx.to_u8()
+        },
+    }
+}
+
+priv fn apply_frame_edits(mut frame: bgifsicle.gif.Frame, gct: Option<bgifsicle.gif.ColorTable>, opts: Options) fails { CliError } {
+    if opts.clear_comments || opts.clear_extensions || opts.clear_names {
+        frame.leading_extensions = filter_extensions(frame.leading_extensions, opts)
+    }
+
+    if opts.position_x is .Some(px) {
+        frame.left = px
+    }
+    if opts.position_y is .Some(py) {
+        frame.top = py
+    }
+
+    let need_gce = opts.delay_cs.is_some()
+        || opts.disposal.is_some()
+        || (opts.set_transparent && opts.transparent.is_some())
+
+    if need_gce || opts.set_transparent {
+        let base: Option<bgifsicle.gif.GraphicControlExt> = match frame.gce {
+            .Some(existing) => .Some(existing),
+            .None => if need_gce {
+                .Some(bgifsicle.gif.GraphicControlExt {
+                    disposal: 0u8,
+                    user_input: false,
+                    transparent_index: .None,
+                    delay_cs: 0u16,
+                })
+            } else {
+                .None
+            },
+        }
+        if base is .Some(gce) {
+            let new_delay = opts.delay_cs ?? gce.delay_cs
+            let new_disposal = opts.disposal ?? gce.disposal
+            let new_trans: Option<u8> = if opts.set_transparent {
+                match opts.transparent {
+                    .None => .None,
+                    .Some(cspec) => {
+                        let table: Option<bgifsicle.gif.ColorTable> = match frame.local_color_table {
+                            .Some(lct) => .Some(clone_color_table(lct)),
+                            .None => match gct {
+                                .Some(gc) => .Some(clone_color_table(gc)),
+                                .None => .None,
+                            },
+                        }
+                        match table {
+                            .Some(t) => .Some(resolve_color_in_table(t, cspec, "transparent")?),
+                            .None => fail CliError { msg: "transparent: frame has no active color table" },
+                        }
+                    },
+                }
+            } else {
+                gce.transparent_index
+            }
+            frame.gce = .Some(bgifsicle.gif.GraphicControlExt {
+                disposal: new_disposal,
+                user_input: gce.user_input,
+                transparent_index: new_trans,
+                delay_cs: new_delay,
+            })
+        }
+    }
+}
+
+priv fn resolve_screen_and_bg(max_w: u16, max_h: u16, base_bg: u8, out_gct: Option<bgifsicle.gif.ColorTable>, opts: Options) -> (u16, u16, u8) fails { CliError } {
+    let final_w: u16 = match opts.screen_w {
+        .Some(w) if w > 0 => w,
+        _ => max_w,
+    }
+    let final_h: u16 = match opts.screen_h {
+        .Some(h) if h > 0 => h,
+        _ => max_h,
+    }
+    let final_bg: u8 = if opts.set_background {
+        match opts.background {
+            .None => 0u8,
+            .Some(cspec) => match out_gct {
+                .Some(ct) => resolve_color_in_table(ct, cspec, "background")?,
+                .None => fail CliError { msg: "background: image has no global color table" },
+            },
+        }
+    } else {
+        base_bg
+    }
+    (final_w, final_h, final_bg)
+}
+
+priv fn prepend_comments(mut out_frames: Vec<bgifsicle.gif.Frame>, mut out_trailing: Vec<bgifsicle.gif.ExtensionBlock>, opts: Options) {
+    if opts.add_comments.is_empty() {
+        return
+    }
+    let new_comments: Vec<bgifsicle.gif.ExtensionBlock> = []
+    for c in opts.add_comments {
+        new_comments.push(bgifsicle.gif.make_comment_extension(c))
+    }
+    if !out_frames.is_empty() {
+        let combined: Vec<bgifsicle.gif.ExtensionBlock> = new_comments
+        for existing in out_frames[0].leading_extensions {
+            combined.push(clone_extension(existing))
+        }
+        out_frames[0].leading_extensions = combined
+    } else {
+        for nc in move new_comments {
+            out_trailing.push(move nc)
+        }
+    }
 }
 
 priv fn color_tables_equal(a: Option<bgifsicle.gif.ColorTable>, b: Option<bgifsicle.gif.ColorTable>) -> bool {
@@ -119,7 +281,7 @@ priv fn color_tables_equal(a: Option<bgifsicle.gif.ColorTable>, b: Option<bgifsi
 }
 
 /// Applies frame selection, multi-file merging (with GCT->LCT promotion and
-/// max screen expansion), and metadata edits (delay, loopcount, comments).
+/// max screen expansion), and metadata edits.
 pub fn apply_ops(inputs: [bgifsicle.gif.GifFile], specs: [InputSpec], opts: Options) -> bgifsicle.gif.GifFile fails { CliError } {
     if inputs.is_empty() {
         fail CliError { msg: "no input GIF files" }
@@ -133,7 +295,7 @@ pub fn apply_ops(inputs: [bgifsicle.gif.GifFile], specs: [InputSpec], opts: Opti
     }
     let out_color_res = first.screen.color_resolution
     let out_sorted = first.screen.sorted
-    let out_bg = first.screen.bg_color_index
+    let base_bg = first.screen.bg_color_index
     let out_aspect = first.screen.pixel_aspect_ratio
     let max_w: u16 = 0u16
     let max_h: u16 = 0u16
@@ -170,6 +332,8 @@ pub fn apply_ops(inputs: [bgifsicle.gif.GifFile], specs: [InputSpec], opts: Opti
                 }
             }
 
+            apply_frame_edits(mut frame, out_gct, opts)?
+
             // Expand logical screen to cover frame bounds (guard against u16 overflow)
             let fw_u64 = frame.left.to_u64() + frame.width.to_u64()
             let fh_u64 = frame.top.to_u64() + frame.height.to_u64()
@@ -177,26 +341,6 @@ pub fn apply_ops(inputs: [bgifsicle.gif.GifFile], specs: [InputSpec], opts: Opti
             let fh: u16 = if fh_u64 > 65535u64 { 65535u16 } else { fh_u64.to_u16() }
             if fw > max_w { max_w = fw }
             if fh > max_h { max_h = fh }
-
-            if opts.clear_comments {
-                frame.leading_extensions = strip_comments(frame.leading_extensions)
-            }
-
-            if opts.delay_cs is .Some(delay) {
-                let new_gce = match frame.gce {
-                    .Some(existing) => bgifsicle.gif.GraphicControlExt {
-                        delay_cs: delay,
-                        ..existing
-                    },
-                    .None => bgifsicle.gif.GraphicControlExt {
-                        disposal: 0u8,
-                        user_input: false,
-                        transparent_index: .None,
-                        delay_cs: delay,
-                    },
-                }
-                frame.gce = .Some(new_gce)
-            }
 
             out_frames.push(frame)
         }
@@ -207,40 +351,66 @@ pub fn apply_ops(inputs: [bgifsicle.gif.GifFile], specs: [InputSpec], opts: Opti
 
         // Keep trailing extensions from inputs
         for ext in g.trailing_extensions {
-            if !opts.clear_comments || !ext.is_comment() {
+            if should_keep_extension(ext, opts) {
                 out_trailing.push(clone_extension(ext))
             }
         }
     }
 
-    // Emit any `--comment` arguments before the first frame (or trailing if no frames)
-    if !opts.add_comments.is_empty() {
-        let new_comments: Vec<bgifsicle.gif.ExtensionBlock> = []
-        for c in opts.add_comments {
-            new_comments.push(bgifsicle.gif.make_comment_extension(c))
-        }
-        if !out_frames.is_empty() {
-            let combined: Vec<bgifsicle.gif.ExtensionBlock> = new_comments
-            for existing in out_frames[0].leading_extensions {
-                combined.push(clone_extension(existing))
-            }
-            out_frames[0].leading_extensions = combined
-        } else {
-            for nc in move new_comments {
-                out_trailing.push(move nc)
-            }
-        }
-    }
+    prepend_comments(mut out_frames, mut out_trailing, opts)
+    let (final_w, final_h, final_bg) = resolve_screen_and_bg(max_w, max_h, base_bg, out_gct, opts)?
 
     bgifsicle.gif.GifFile {
         version: out_version,
         screen: bgifsicle.gif.ScreenDescriptor {
-            width: max_w,
-            height: max_h,
+            width: final_w,
+            height: final_h,
             color_resolution: out_color_res,
             sorted: out_sorted,
-            bg_color_index: out_bg,
+            bg_color_index: final_bg,
             pixel_aspect_ratio: out_aspect,
+            global_color_table: out_gct,
+        },
+        loop_count: out_loop,
+        frames: out_frames,
+        trailing_extensions: out_trailing,
+    }
+}
+
+/// Extracts a single frame into a standalone GifFile for `--explode`, preserving
+/// logical screen dimensions and loop count while applying metadata edits.
+pub fn apply_single_frame(g: bgifsicle.gif.GifFile, frame_index: u64, opts: Options) -> bgifsicle.gif.GifFile fails { CliError } {
+    let out_gct: Option<bgifsicle.gif.ColorTable> = match g.screen.global_color_table {
+        .Some(ct) => .Some(clone_color_table(ct)),
+        .None => .None,
+    }
+    let out_loop: bgifsicle.gif.LoopCount = if opts.set_loop {
+        opts.loop_count
+    } else {
+        g.loop_count
+    }
+    let frame = clone_frame(g.frames[frame_index])
+    apply_frame_edits(mut frame, out_gct, opts)?
+
+    let out_frames: Vec<bgifsicle.gif.Frame> = [frame]
+    let out_trailing: Vec<bgifsicle.gif.ExtensionBlock> = []
+    for ext in g.trailing_extensions {
+        if should_keep_extension(ext, opts) {
+            out_trailing.push(clone_extension(ext))
+        }
+    }
+    prepend_comments(mut out_frames, mut out_trailing, opts)
+    let (final_w, final_h, final_bg) = resolve_screen_and_bg(g.screen.width, g.screen.height, g.screen.bg_color_index, out_gct, opts)?
+
+    bgifsicle.gif.GifFile {
+        version: g.version,
+        screen: bgifsicle.gif.ScreenDescriptor {
+            width: final_w,
+            height: final_h,
+            color_resolution: g.screen.color_resolution,
+            sorted: g.screen.sorted,
+            bg_color_index: final_bg,
+            pixel_aspect_ratio: g.screen.pixel_aspect_ratio,
             global_color_table: out_gct,
         },
         loop_count: out_loop,

@@ -130,11 +130,6 @@ pub fn GifError.message(e: GifError) -> str {
     }
 }
 
-pub fn format_extension_text(ext: ExtensionBlock) -> str {
-    let raw = ext.payload()
-    std.text.from_utf8_lossy(raw)
-}
-
 pub fn make_comment_extension(text: str) -> ExtensionBlock {
     let bytes = std.bytes.of_str(text)
     let sub_blocks = pack_sub_blocks(bytes)
