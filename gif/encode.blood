@@ -91,9 +91,50 @@ priv fn needs_gif89a(gif: GifFile) -> bool {
     false
 }
 
+priv fn estimate_sub_blocks_len(blocks: [Vec<u8>]) -> u64 {
+    let total: u64 = 1 // trailing 0x00
+    for blk in blocks {
+        let len = blk.len()
+        if len > 0 {
+            let overhead = (len + 254) / 255
+            total = total + len + overhead
+        }
+    }
+    total
+}
+
+priv fn estimate_encoded_size(gif: GifFile) -> u64 {
+    let total: u64 = 14 // header + screen descriptor + trailer
+    if gif.screen.global_color_table is .Some(ct) {
+        let bits = ct.size_bits()
+        total = total + (1u64 << (bits.to_u64() + 1)) * 3
+    }
+    if gif.loop_count != .None {
+        total = total + 19
+    }
+    for frame in gif.frames {
+        for ext in frame.leading_extensions {
+            total = total + 2 + estimate_sub_blocks_len(ext.sub_blocks)
+        }
+        if frame.gce.is_some() {
+            total = total + 8
+        }
+        total = total + 11 // image descriptor + min code size
+        if frame.local_color_table is .Some(ct) {
+            let bits = ct.size_bits()
+            total = total + (1u64 << (bits.to_u64() + 1)) * 3
+        }
+        total = total + (if frame.image_data.raw_sub_blocks.is_empty() { 1 } else { frame.image_data.raw_sub_blocks.len() })
+    }
+    for ext in gif.trailing_extensions {
+        total = total + 2 + estimate_sub_blocks_len(ext.sub_blocks)
+    }
+    total
+}
+
 /// Serializes a GifFile back to GIF87a/GIF89a bytes using raw LZW passthrough.
 pub fn encode_gif(gif: GifFile) -> Vec<u8> {
-    let w = std.bytes.Writer.new()
+    let w = std.bytes.Writer.with_capacity(estimate_encoded_size(gif))
     if needs_gif89a(gif) {
         w.push_bytes(b"GIF89a")
     } else {
@@ -147,7 +188,11 @@ pub fn encode_gif(gif: GifFile) -> Vec<u8> {
         }
 
         w.push_u8(frame.image_data.lzw_min_code_size)
-        write_sub_blocks(mut w, frame.image_data.sub_blocks)
+        if frame.image_data.raw_sub_blocks.is_empty() {
+            w.push_u8(0u8)
+        } else {
+            w.push_bytes(frame.image_data.raw_sub_blocks)
+        }
     }
 
     for ext in gif.trailing_extensions {

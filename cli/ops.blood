@@ -81,12 +81,8 @@ priv fn clone_frame(f: bgifsicle.gif.Frame) -> bgifsicle.gif.Frame {
     for e in f.leading_extensions {
         exts.push(clone_extension(e))
     }
-    let subs: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(f.image_data.sub_blocks.len())
-    for blk in f.image_data.sub_blocks {
-        let b = std.bytes.Bytes.with_capacity(blk.len())
-        b.push_bytes(blk)
-        subs.push(b.into_vec())
-    }
+    let raw_b = std.bytes.Bytes.with_capacity(f.image_data.raw_sub_blocks.len())
+    raw_b.push_bytes(f.image_data.raw_sub_blocks)
     bgifsicle.gif.Frame {
         left: f.left,
         top: f.top,
@@ -99,7 +95,7 @@ priv fn clone_frame(f: bgifsicle.gif.Frame) -> bgifsicle.gif.Frame {
         leading_extensions: exts,
         image_data: bgifsicle.gif.ImageData {
             lzw_min_code_size: f.image_data.lzw_min_code_size,
-            sub_blocks: subs,
+            raw_sub_blocks: raw_b.into_vec(),
         },
     }
 }
@@ -161,7 +157,7 @@ pub fn apply_ops(inputs: [bgifsicle.gif.GifFile], specs: [InputSpec], opts: Opti
             []
         }
         let selected = select_frame_indices(fspecs, g.frames.len())?
-        let same_gct = color_tables_equal(g.screen.global_color_table, out_gct)
+        let same_gct = idx == 0 || color_tables_equal(g.screen.global_color_table, out_gct)
 
         for fi in selected {
             let frame = clone_frame(g.frames[fi])
@@ -170,12 +166,15 @@ pub fn apply_ops(inputs: [bgifsicle.gif.GifFile], specs: [InputSpec], opts: Opti
             if frame.local_color_table.is_none() && !same_gct {
                 if g.screen.global_color_table is .Some(gct) {
                     frame.local_color_table = .Some(clone_color_table(gct))
+                    frame.sorted = g.screen.sorted
                 }
             }
 
-            // Expand logical screen to cover frame bounds
-            let fw = frame.left + frame.width
-            let fh = frame.top + frame.height
+            // Expand logical screen to cover frame bounds (guard against u16 overflow)
+            let fw_u64 = frame.left.to_u64() + frame.width.to_u64()
+            let fh_u64 = frame.top.to_u64() + frame.height.to_u64()
+            let fw: u16 = if fw_u64 > 65535u64 { 65535u16 } else { fw_u64.to_u16() }
+            let fh: u16 = if fh_u64 > 65535u64 { 65535u16 } else { fh_u64.to_u16() }
             if fw > max_w { max_w = fw }
             if fh > max_h { max_h = fh }
 

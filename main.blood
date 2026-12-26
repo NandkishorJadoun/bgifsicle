@@ -14,12 +14,10 @@ priv fn read_input(path: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Stdio } fai
     }
 }
 
-priv fn write_output(path: Option<str>, data: [u8]) -> () needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn write_output(path: Option<str>, data: Vec<u8>) -> () needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     match path {
         .Some(p) if p != "-" => {
-            let b = std.bytes.Bytes.with_capacity(data.len())
-            b.push_bytes(data)
-            std.sys.Fs.write(p, b.into_vec())?
+            std.sys.Fs.write(p, data)?
         },
         _ => {
             std.sys.Stdio.write_out(data)?
@@ -60,6 +58,7 @@ priv fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     }
 
     let decoded_gifs: Vec<gif.GifFile> = Vec.with_capacity<gif.GifFile>(inputs_spec.len())
+    let info_only = opts.info_count == 1
     for spec in inputs_spec {
         let raw = try {
             read_input(spec.path)?
@@ -67,7 +66,11 @@ priv fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
             e => return die("${spec.path}: $e"),
         }
         let g = try {
-            gif.decode_gif(raw)?
+            if info_only {
+                gif.decode_gif_info(raw)?
+            } else {
+                gif.decode_gif(raw)?
+            }
         } catch {
             e => return die("${spec.path}: ${e.message()}"),
         }
@@ -81,7 +84,11 @@ priv fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
             let label = if inputs_spec[i].path == "-" { "<stdin>" } else { inputs_spec[i].path }
             let info_text = cli.format_info(label, decoded_gifs[i])
             if opts.info_count >= 2 {
-                std.sys.Stdio.eprintln(info_text)
+                try {
+                    std.sys.Stdio.write_err_bytes(info_text)?
+                } catch {
+                    e => return die("$e"),
+                }
             } else {
                 try {
                     std.sys.Stdio.write_out(info_text)?
