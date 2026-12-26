@@ -136,7 +136,7 @@ priv fn parse_loopcount_val(s: str) -> bgifsicle.gif.LoopCount fails { CliError 
     }
 }
 
-priv fn add_frame_spec(mut opts: Options, spec: FrameSpec) fails { CliError } {
+priv fn add_frame_spec(mut opts: Options, spec: FrameSpec) {
     if opts.inputs.is_empty() {
         // Standalone `#spec` before any file applies to stdin
         opts.inputs.push(InputSpec { path: "-", frame_specs: [spec] })
@@ -271,14 +271,14 @@ pub fn parse_args(args: [str]) -> Options fails { CliError } {
             }
         } else if !end_of_opts && arg.starts_with("#") {
             let spec = parse_frame_spec(arg[1..arg.len()])?
-            add_frame_spec(mut opts, spec)?
+            add_frame_spec(mut opts, spec)
             continue(i + 1)
         } else {
             // File path, possibly with trailing `#spec` (e.g. `file.gif#0-3`)
             let hash_opt: Option<u64> = try {
                 .Some(arg.find("#")?)
             } catch {
-                _ => .None,
+                std.NotFound => .None,
             }
             match hash_opt {
                 .Some(pos) if pos > 0 && !end_of_opts => {

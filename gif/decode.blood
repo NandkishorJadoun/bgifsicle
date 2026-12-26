@@ -30,6 +30,42 @@ priv fn read_color_table(mut r: std.bytes.Reader, size_bits: u8) -> ColorTable f
     ColorTable { colors }
 }
 
+priv fn parse_gce(gce_packed: u8, delay_cs: u16, trans_byte: u8) -> GraphicControlExt {
+    let disposal = (gce_packed >> 2) & 0x07u8
+    let user_input = (gce_packed & 0x02u8) != 0
+    let trans_flag = (gce_packed & 0x01u8) != 0
+    let transparent_index: Option<u8> = if trans_flag {
+        .Some(trans_byte)
+    } else {
+        .None
+    }
+    GraphicControlExt {
+        disposal,
+        user_input,
+        transparent_index,
+        delay_cs,
+    }
+}
+
+priv fn skip_sub_blocks(mut r: std.bytes.Reader) fails { GifError } {
+    loop {
+        let size = read_u8(mut r)?.to_u64()
+        if size == 0 {
+            break
+        }
+        let .Some(()) = r.skip(size) else { fail .UnexpectedEof }
+    }
+}
+
+priv fn read_raw_sub_blocks(data: [u8], mut r: std.bytes.Reader) -> Vec<u8> fails { GifError } {
+    let start = r.pos()
+    skip_sub_blocks(mut r)?
+    let end = r.pos()
+    let b = std.bytes.Bytes.with_capacity(end - start)
+    b.push_bytes(data[start..end])
+    b.into_vec()
+}
+
 priv fn read_sub_blocks(mut r: std.bytes.Reader) -> Vec<Vec<u8>> fails { GifError } {
     let blocks: Vec<Vec<u8>> = []
     loop {
@@ -72,6 +108,15 @@ priv fn is_netscape_loop_ext(blocks: [Vec<u8>]) -> Option<LoopCount> {
 
 /// Parses a GIF87a or GIF89a byte stream without re-encoding image data.
 pub fn decode_gif(data: [u8]) -> GifFile fails { GifError } {
+    decode_gif_inner(data, false)?
+}
+
+/// Parses GIF87a/GIF89a structure and metadata while skipping compressed image payloads.
+pub fn decode_gif_info(data: [u8]) -> GifFile fails { GifError } {
+    decode_gif_inner(data, true)?
+}
+
+priv fn decode_gif_inner(data: [u8], skip_images: bool) -> GifFile fails { GifError } {
     let r = std.bytes.Reader.new(data)
     let header = read_exact(mut r, 6)?
     let version: GifVersion = if header == b"GIF87a" {
@@ -114,45 +159,51 @@ pub fn decode_gif(data: [u8]) -> GifFile fails { GifError } {
     let pending_exts: Vec<ExtensionBlock> = []
 
     loop {
-        if r.remaining() == 0 {
-            // Tolerate missing trailer? Per spec fail loudly if stream ends mid-file.
-            fail .UnexpectedEof
-        }
         let introducer = read_u8(mut r)?
         if introducer == 0x3Bu8 {
             break
         } else if introducer == 0x21u8 {
             let label = read_u8(mut r)?
-            let blocks = read_sub_blocks(mut r)?
             if label == 0xF9u8 {
-                let raw = flatten_sub_blocks(blocks)
-                if raw.len() >= 4 {
-                    let gce_packed = raw[0]
-                    let disposal = (gce_packed >> 2) & 0x07u8
-                    let user_input = (gce_packed & 0x02u8) != 0
-                    let trans_flag = (gce_packed & 0x01u8) != 0
-                    let delay_cs = raw[1].to_u16() | (raw[2].to_u16() << 8)
-                    let transparent_index: Option<u8> = if trans_flag {
-                        .Some(raw[3])
-                    } else {
-                        .None
+                let block_len = read_u8(mut r)?.to_u64()
+                if block_len == 4 {
+                    let gce_packed = read_u8(mut r)?
+                    let delay_cs = read_u16_le(mut r)?
+                    let trans_byte = read_u8(mut r)?
+                    let term = read_u8(mut r)?
+                    if term != 0 {
+                        let .Some(()) = r.skip(term.to_u64()) else { fail .UnexpectedEof }
+                        skip_sub_blocks(mut r)?
                     }
-                    pending_gce = .Some(GraphicControlExt {
-                        disposal,
-                        user_input,
-                        transparent_index,
-                        delay_cs,
-                    })
+                    pending_gce = .Some(parse_gce(gce_packed, delay_cs, trans_byte))
                 } else {
-                    fail .InvalidFormat { msg: "truncated Graphic Control Extension" }
-                }
-            } else if label == 0xFFu8 {
-                if is_netscape_loop_ext(blocks) is .Some(lc) {
-                    loop_count = lc
-                } else {
-                    pending_exts.push(ExtensionBlock { label, sub_blocks: blocks })
+                    let raw = if block_len > 0 {
+                        let first = read_exact(mut r, block_len)?
+                        let buf = std.bytes.Bytes.with_capacity(block_len)
+                        buf.push_bytes(first)
+                        let rest = read_sub_blocks(mut r)?
+                        for blk in rest {
+                            buf.push_bytes(blk)
+                        }
+                        buf.into_vec()
+                    } else {
+                        []
+                    }
+                    if raw.len() >= 4 {
+                        let delay_cs = raw[1].to_u16() | (raw[2].to_u16() << 8)
+                        pending_gce = .Some(parse_gce(raw[0], delay_cs, raw[3]))
+                    } else {
+                        fail .InvalidFormat { msg: "truncated Graphic Control Extension" }
+                    }
                 }
             } else {
+                let blocks = read_sub_blocks(mut r)?
+                if label == 0xFFu8 {
+                    if is_netscape_loop_ext(blocks) is .Some(lc) {
+                        loop_count = lc
+                        continue
+                    }
+                }
                 pending_exts.push(ExtensionBlock { label, sub_blocks: blocks })
             }
         } else if introducer == 0x2Cu8 {
@@ -173,7 +224,12 @@ pub fn decode_gif(data: [u8]) -> GifFile fails { GifError } {
             }
 
             let lzw_min_code_size = read_u8(mut r)?
-            let sub_blocks = read_sub_blocks(mut r)?
+            let raw_sub_blocks: Vec<u8> = if skip_images {
+                skip_sub_blocks(mut r)?
+                []
+            } else {
+                read_raw_sub_blocks(data, mut r)?
+            }
 
             let exts = pending_exts
             pending_exts = []
@@ -190,7 +246,7 @@ pub fn decode_gif(data: [u8]) -> GifFile fails { GifError } {
                 local_color_table,
                 gce,
                 leading_extensions: exts,
-                image_data: ImageData { lzw_min_code_size, sub_blocks },
+                image_data: ImageData { lzw_min_code_size, raw_sub_blocks },
             })
         } else {
             fail .InvalidBlock { label: introducer }
@@ -208,11 +264,14 @@ pub fn decode_gif(data: [u8]) -> GifFile fails { GifError } {
 
 /// Converts GIF 4-pass interlaced rows into linear top-to-bottom row order.
 pub fn deinterlace(width: u64, height: u64, src: [u8]) -> Vec<u8> {
-    let total = width * height
-    let out: Vec<u8> = Vec.filled<u8>(total, 0u8)
-    if width == 0 || height == 0 || src.len() < total {
-        return out
+    if width == 0 || height == 0 {
+        return []
     }
+    let total = width * height
+    if src.len() < total {
+        return Vec.filled<u8>(total, 0u8)
+    }
+    let out: Vec<u8> = Vec.filled<u8>(total, 0u8)
     let starts: [u64; 4] = [0, 4, 2, 1]
     let steps: [u64; 4] = [8, 8, 4, 2]
     let src_row: u64 = 0
@@ -248,4 +307,29 @@ test "deinterlace restores row order" {
 test "decode_gif rejects invalid header" {
     let r = try decode_gif(b"PNG1234567890")
     assert r.is_err()
+}
+
+test "decode_gif handles GCE with trailing sub-block" {
+    // 1x1 GIF89a with a GCE of block_len=4 followed by a 2-byte trailing sub-block
+    let raw: Vec<u8> = [
+        0x47u8, 0x49u8, 0x46u8, 0x38u8, 0x39u8, 0x61u8, // GIF89a
+        1u8, 0u8, 1u8, 0u8, 0x80u8, 0u8, 0u8,           // 1x1, GCT 2 colors
+        0u8, 0u8, 0u8, 255u8, 255u8, 255u8,             // GCT
+        0x21u8, 0xF9u8, 4u8, 0x04u8, 10u8, 0u8, 0u8,    // GCE: disposal=1, delay=10
+        2u8, 0xABu8, 0xCDu8, 0u8,                       // trailing 2-byte sub-block + terminator
+        0x2Cu8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 1u8, 0u8, 0u8, // image descriptor
+        2u8, 2u8, 0x44u8, 0x01u8, 0u8,                  // LZW image data
+        0x3Bu8,                                         // trailer
+    ]
+    let g = decode_gif(raw)?
+    assert g.frames.len() == 1
+    assert g.frames[0].gce == .Some(GraphicControlExt {
+        disposal: 1u8,
+        user_input: false,
+        transparent_index: .None,
+        delay_cs: 10u16,
+    })
+    let info = decode_gif_info(raw)?
+    assert info.frames.len() == 1
+    assert info.frames[0].image_data.raw_sub_blocks.is_empty()
 }
