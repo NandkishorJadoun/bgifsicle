@@ -67,7 +67,7 @@ Requires [Blood](https://github.com/anomalyco/blood) `0.0.23` or newer and Clang
 export PATH="$HOME/.blood/bin:$PATH"
 
 blood check           # typecheck and verify
-blood test            # run the unit test suite (27 tests)
+blood test            # run the unit test suite (28 tests)
 blood lint --dead --entry bgifsicle.main # lint and dead-code check
 blood build           # build the bgifsicle binary
 blood build --release # build an optimized release binary

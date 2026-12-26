@@ -456,6 +456,10 @@ priv fn build_palette_and_indices(
         }
     }
 
+    // Build LUT over opaque entries only, BEFORE appending the dummy transparent
+    // slot (which is RGB 0,0,0 and would otherwise capture evicted opaque black pixels).
+    let out_lut = PaletteLut.from_colors(palette.view_of())
+
     // Ensure palette has at least 2 entries (minimum valid GIF color table size)
     let trans_idx: Option<u8> = if need_trans {
         let ti = palette.len().to_u8()
@@ -468,7 +472,6 @@ priv fn build_palette_and_indices(
         palette.push(Rgb { r: 0u8, g: 0u8, b: 0u8 })
     }
 
-    let out_lut = PaletteLut.from_colors(palette.view_of())
     let indices: Vec<u8> = Vec.filled<u8>(plen, 0u8)
     for i in 0..plen {
         let px = pixels[i]
@@ -849,22 +852,6 @@ priv fn clone_u16_vec(src: [u16]) -> Vec<u16> {
         out.push(v)
     }
     out
-}
-
-@overflow(wrap)
-priv fn copy_u16_rect(mut dst: Vec<u16>, src: [u16], screen_w: u64, screen_h: u64, left: u64, top: u64, fw: u64, fh: u64) {
-    let y1 = if top + fh < screen_h { top + fh } else { screen_h }
-    let x1 = if left + fw < screen_w { left + fw } else { screen_w }
-    let y = top
-    while y < y1 {
-        let row = y * screen_w
-        let x = left
-        while x < x1 {
-            dst[row + x] = src[row + x]
-            x = x + 1
-        }
-        y = y + 1
-    }
 }
 
 @overflow(wrap)
@@ -1388,8 +1375,13 @@ priv fn compact_global_gct_if_smaller(mut gif: GifFile, used: [bool], full_compa
     let dec_scratch = LzwDecodeScratch.new()
     let enc_scratch = LzwEncodeScratch.new()
     let dec_out: Vec<u8> = Vec.filled<u8>(gif.screen.width.to_u64() * gif.screen.height.to_u64(), 0u8)
+    let old_gct_bytes = (1u64 << (old_bits.to_u64() + 1)) * 3
+    let new_gct_bytes = (1u64 << (new_bits.to_u64() + 1)) * 3
+    let old_sub_total: u64 = 0u64
+    let new_sub_total: u64 = 0u64
     let remapped_frames: Vec<Frame> = Vec.with_capacity<Frame>(gif.frames.len())
     for f in gif.frames {
+        old_sub_total = old_sub_total + f.image_data.raw_sub_blocks.len()
         let total = f.width.to_u64() * f.height.to_u64()
         let decoded_n = lzw_decode_raw_into(f.image_data.lzw_min_code_size, f.image_data.raw_sub_blocks.view_of(), total, mut dec_scratch, mut dec_out)?
         if decoded_n < total {
@@ -1404,6 +1396,7 @@ priv fn compact_global_gct_if_smaller(mut gif: GifFile, used: [bool], full_compa
             }
         }
         let new_sub = lzw_encode_sub_blocks_reuse(new_min_cs, dec_out.view_of()[0..total], mut enc_scratch)?
+        new_sub_total = new_sub_total + new_sub.len()
         let new_gce: Option<GraphicControlExt> = match f.gce {
             .Some(g) => {
                 let new_ti: Option<u8> = match g.transparent_index {
@@ -1435,9 +1428,13 @@ priv fn compact_global_gct_if_smaller(mut gif: GifFile, used: [bool], full_compa
             image_data: ImageData { lzw_min_code_size: new_min_cs, raw_sub_blocks: new_sub },
         })
     }
+    if new_gct_bytes + new_sub_total >= old_gct_bytes + old_sub_total {
+        return
+    }
     if full_compact {
         let bg = gif.screen.bg_color_index.to_u64()
         gif.screen.bg_color_index = if bg < n && used[bg] { remap[bg] } else { 0u8 }
+        gif.screen.sorted = false
     } else if gif.screen.bg_color_index.to_u64() >= new_ct.len() {
         gif.screen.bg_color_index = 0u8
     }
@@ -1618,14 +1615,9 @@ priv fn optimize_gif_indexed_nodisp(gif: GifFile, level: u8, keep_empty: bool) -
             let rx = min_x
             while rx <= max_x {
                 let cp = canvas[drow + rx]
-                let in_src = rx >= fl && rx < x1 && ry >= ft && ry < y1
-                let next_v: u16 = if in_src {
-                    let sidx = indices[srow + (rx - fl)]
-                    let is_t = match trans_idx { .Some(ti) => sidx == ti, .None => false }
-                    if is_t { cp } else { sidx.to_u16() }
-                } else {
-                    cp
-                }
+                let sidx = indices[srow + (rx - fl)]
+                let is_t = match trans_idx { .Some(ti) => sidx == ti, .None => false }
+                let next_v: u16 = if is_t { cp } else { sidx.to_u16() }
                 let unchanged = next_v == cp
                 if unchanged {
                     any_masked = true
@@ -1704,8 +1696,6 @@ priv fn optimize_gif_indexed_nodisp(gif: GifFile, level: u8, keep_empty: bool) -
 
         let best_sub = lzw_encode_sub_blocks_reuse(gct_min_cs, raw_u8.view_of(), mut enc_scratch)?
         let best_ti = raw_ti
-        let best_lct: Option<ColorTable> = .None
-        let best_min_cs = gct_min_cs
         let used_mask = false
 
         // In -O2/-O3, test transparency masking when unchanged pixels exist inside the bbox
@@ -1876,9 +1866,7 @@ priv fn optimize_gif_indexed_nodisp(gif: GifFile, level: u8, keep_empty: bool) -
 /// bbox scanning, and direct LZW sub-block streaming with zero RGB hashing.
 priv fn optimize_gif_indexed(gif: GifFile, level: u8, keep_empty: bool) -> Option<GifFile> fails { GifError } {
     if all_frames_nodisp(gif) {
-        if optimize_gif_indexed_nodisp(gif, level, keep_empty)? is .Some(zero_copy) {
-            return .Some(zero_copy)
-        }
+        return optimize_gif_indexed_nodisp(gif, level, keep_empty)?
     }
     let gct = match gif.screen.global_color_table {
         .Some(ct) => ct,
@@ -2289,6 +2277,7 @@ priv fn promote_shared_lct_to_gct(mut gif: GifFile) {
             }
         }
         gif.screen.global_color_table = clone_ct_opt(first_lct)
+        gif.screen.sorted = false
         for i in 0..gif.frames.len() {
             gif.frames[i].local_color_table = .None
         }
@@ -2512,8 +2501,9 @@ pub fn optimize_gif(gif: GifFile, level: u8, keep_empty: bool) -> GifFile fails 
                 // keep disposal 1 (asis) here and let the next frame upgrade to 2 if needed.
                 let out_disp: u8 = 1u8
                 let raw_rect = extract_rect_pixels(cur_canvas.view_of(), base_canvas.view_of(), sw, x0, y0, bw, bh, false)
-                let can_use_orig = out_eq_orig && !upgraded_prev_disposal && orig_disposal <= 1u8
-                let raw_fits_256 = has_at_most_opaque_colors(raw_rect.view_of(), 256u64)
+                let can_use_orig = out_eq_orig && !upgraded_prev_disposal
+                let raw_limit: u64 = if has_transparent_pixel(raw_rect.view_of()) { 255u64 } else { 256u64 }
+                let raw_fits_256 = has_at_most_opaque_colors(raw_rect.view_of(), raw_limit)
 
                 // Fast lossless path for multi-LCT frames whose composited bbox exceeds 256 colors
                 // (e.g. iss634.gif): keep the frame's own LCT and mask unchanged pixels using its own
@@ -3073,6 +3063,25 @@ test "build_palette_and_indices falls back cleanly over 256 colors" {
     assert ct.len() == 256
     assert idx.len() == 301
     assert ti.is_some()
+}
+
+test "build_palette_and_indices does not map evicted opaque black to transparent" {
+    let pixels: Vec<u32> = [TRANSPARENT_PX]
+    // 255 non-black colors occurring twice each -> fill palette[0..255]
+    for i in 1..256u32 {
+        let r = (i % 16u32) * 17u32
+        let g = (i / 16u32) * 17u32
+        let px = pack_rgb(Rgb { r: r.to_u8(), g: g.to_u8(), b: 128u8 })
+        pixels.push(px)
+        pixels.push(px)
+    }
+    // Opaque black occurring once -> evicted from palette[0..255], must NOT map to trans_idx!
+    pixels.push(pack_rgb(Rgb { r: 0u8, g: 0u8, b: 0u8 }))
+    let (ct, idx, ti) = build_palette_and_indices(pixels.view_of(), .None, .None)
+    assert ct.len() == 256
+    let trans_i = ti ?? 0u8
+    assert idx[0] == trans_i
+    assert idx[pixels.len() - 1] != trans_i
 }
 
 test "optimize handles uncovered clear rect after disposal=2 (bug #1)" {

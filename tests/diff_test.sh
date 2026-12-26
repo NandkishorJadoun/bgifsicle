@@ -54,8 +54,8 @@ check_roundtrip() {
     "$GIFSICLE" --info "$tmp/b.gif" > "$tmp/b.info"
     "$GIFSICLE" --info "$tmp/g.gif" > "$tmp/g.info"
     # Normalize the filename header line before comparing
-    sd '\* \S+' '* <out>' "$tmp/b.info"
-    sd '\* \S+' '* <out>' "$tmp/g.info"
+    sd '^\* \S+' '* <out>' "$tmp/b.info"
+    sd '^\* \S+' '* <out>' "$tmp/g.info"
     if diff -u "$tmp/g.info" "$tmp/b.info" > "$tmp/diff.txt"; then
         echo "PASS  [$label] output validates identically in gifsicle --info"
         pass=$((pass + 1))

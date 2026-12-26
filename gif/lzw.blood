@@ -96,17 +96,11 @@ pub fn lzw_decode_raw_into(
         while bit_count < code_size {
             if block_rem == 0 {
                 if raw_pos >= raw_len {
-                    if out_pos > 0 {
-                        return out_pos
-                    }
                     fail .InvalidLzwData
                 }
                 let blen = raw[raw_pos].to_u64()
                 raw_pos = raw_pos + 1
                 if blen == 0 {
-                    if out_pos > 0 {
-                        return out_pos
-                    }
                     fail .InvalidLzwData
                 }
                 if raw_pos + blen > raw_len {
@@ -262,10 +256,6 @@ pub fn lzw_decode_reuse(
         }
         while bit_count < code_size {
             if byte_pos >= comp_len {
-                if out_pos > 0 && (expected_pixels == 0 || out_pos >= expected_pixels) {
-                    out_buf.truncate(out_pos)
-                    return out_buf
-                }
                 fail .InvalidLzwData
             }
             bit_buf = bit_buf | (compressed[byte_pos].to_u64() << bit_count)
@@ -349,7 +339,8 @@ pub fn lzw_decode_reuse(
         prev_code = code.to_i64()
     }
 
-    out_buf.truncate(out_pos)
+    let final_len = if expected_pixels > 0 && out_pos > expected_pixels { expected_pixels } else { out_pos }
+    out_buf.truncate(final_len)
     out_buf
 }
 
@@ -587,7 +578,7 @@ pub fn lzw_encode_sub_blocks_reuse(
                 chunk_len = chunk_len + 1
                 if chunk_len == 255 {
                     let hdr = out.slice_mut(len_pos, len_pos + 1)
-                hdr[0] = 255u8
+                    hdr[0] = 255u8
                     len_pos = out.len()
                     out.push_byte(0u8)
                     chunk_len = 0
@@ -611,7 +602,7 @@ pub fn lzw_encode_sub_blocks_reuse(
                     chunk_len = chunk_len + 1
                     if chunk_len == 255 {
                         let hdr = out.slice_mut(len_pos, len_pos + 1)
-                hdr[0] = 255u8
+                        hdr[0] = 255u8
                         len_pos = out.len()
                         out.push_byte(0u8)
                         chunk_len = 0

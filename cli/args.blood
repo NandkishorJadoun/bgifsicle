@@ -113,7 +113,7 @@ priv fn set_optimize(mut opts: Options, mode: bgifsicle.gif.OptimizeMode) fails 
 }
 
 priv fn parse_optimize_level(s: str) -> bgifsicle.gif.OptimizeMode fails { CliError } {
-    if s.is_empty() || s == "1" {
+    if s == "1" {
         .Level1
     } else if s == "0" {
         .None
@@ -270,21 +270,19 @@ pub fn parse_frame_spec(spec: str) -> FrameSpec fails { CliError } {
     if !looks_numeric {
         return .Name(spec.clone())
     }
-    // Check if a numeric-looking spec with digits actually contains non-digit/non-'-' chars (e.g. `#0foo`)
-    if first != 0x2Du8 {
-        let all_num = loop (k: u64 = 0) {
-            if k >= spec.len() {
-                break true
-            }
-            let b = spec.byte(k)
-            if !((b >= 0x30u8 && b <= 0x39u8) || b == 0x2Du8) {
-                break false
-            }
-            continue(k + 1)
+    // Check if a numeric-looking spec actually contains non-digit/non-'-' chars (e.g. `#0foo`, `#-hero`)
+    let all_num = loop (k: u64 = 0) {
+        if k >= spec.len() {
+            break true
         }
-        if !all_num {
-            return .Name(spec.clone())
+        let b = spec.byte(k)
+        if !((b >= 0x30u8 && b <= 0x39u8) || b == 0x2Du8) {
+            break false
         }
+        continue(k + 1)
+    }
+    if !all_num {
+        return .Name(spec.clone())
     }
     // Look for a range separator `-` that isn't a leading negative sign.
     // Cases:
@@ -992,4 +990,6 @@ test "parse_args optimize and unoptimize flags" {
     assert (try parse_args(["-Obogus", "a.gif"])).is_err()
     assert (try parse_args(["-O9", "a.gif"])).is_err()
     assert (try parse_args(["-O20", "a.gif"])).is_err()
+    assert (try parse_args(["--optimize=", "a.gif"])).is_err()
+    assert (parse_frame_spec("-hero")?) == .Name("-hero")
 }
