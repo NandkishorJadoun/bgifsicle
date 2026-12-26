@@ -263,7 +263,7 @@ priv fn decode_gif_inner(data: [u8], skip_images: bool) -> GifFile fails { GifEr
 }
 
 /// Converts GIF 4-pass interlaced rows into linear top-to-bottom row order.
-priv fn deinterlace(width: u64, height: u64, src: [u8]) -> Vec<u8> {
+pub fn deinterlace(width: u64, height: u64, src: [u8]) -> Vec<u8> {
     if width == 0 || height == 0 {
         return []
     }

@@ -60,6 +60,9 @@ pub struct Options {
     pub clear_extensions: bool
     pub clear_names: bool
     pub add_comments: Vec<str>
+    pub optimize: bgifsicle.gif.OptimizeMode
+    pub keep_empty: bool
+    pub conserve_memory: bool
     pub inputs: Vec<InputSpec>
     pub actions: Vec<FrameAction>
 }
@@ -87,8 +90,39 @@ pub fn Options.default() -> Options {
         clear_extensions: false,
         clear_names: false,
         add_comments: [],
+        optimize: .None,
+        keep_empty: false,
+        conserve_memory: false,
         inputs: [],
         actions: [],
+    }
+}
+
+priv fn set_optimize(mut opts: Options, mode: bgifsicle.gif.OptimizeMode) fails { CliError } {
+    if mode == .None {
+        opts.optimize = .None
+        return
+    }
+    if opts.optimize == .Unoptimize && mode != .Unoptimize {
+        fail CliError { msg: "conflicting options: cannot combine --unoptimize (-U) with optimization (-O)" }
+    }
+    if mode == .Unoptimize && opts.optimize != .None && opts.optimize != .Unoptimize {
+        fail CliError { msg: "conflicting options: cannot combine --unoptimize (-U) with optimization (-O)" }
+    }
+    opts.optimize = mode
+}
+
+priv fn parse_optimize_level(s: str) -> bgifsicle.gif.OptimizeMode fails { CliError } {
+    if s.is_empty() || s == "1" {
+        .Level1
+    } else if s == "0" {
+        .None
+    } else if s == "2" {
+        .Level2
+    } else if s == "3" {
+        .Level3
+    } else {
+        fail CliError { msg: "invalid optimization level '$s' (expected 0, 1, 2, or 3)" }
     }
 }
 
@@ -421,6 +455,28 @@ pub fn parse_args(args: [str]) -> Options fails { CliError } {
             } else if arg == "--explode" {
                 set_mode(mut opts, .Explode)?
                 continue(i + 1)
+            } else if arg == "--unoptimize" {
+                set_optimize(mut opts, .Unoptimize)?
+                continue(i + 1)
+            } else if arg == "--no-optimize" {
+                set_optimize(mut opts, .None)?
+                continue(i + 1)
+            } else if arg == "--optimize" {
+                set_optimize(mut opts, .Level1)?
+                continue(i + 1)
+            } else if arg.starts_with("--optimize=") {
+                let val = arg[11..arg.len()]
+                if val == "keep-empty" {
+                    opts.keep_empty = true
+                } else if val == "no-keep-empty" {
+                    opts.keep_empty = false
+                } else {
+                    set_optimize(mut opts, parse_optimize_level(val)?)?
+                }
+                continue(i + 1)
+            } else if arg == "--conserve-memory" {
+                opts.conserve_memory = true
+                continue(i + 1)
             } else if arg == "--delete" {
                 flush_action(mut opts, mut active_action, mut action_targets, mut action_inputs)?
                 active_action = 1
@@ -594,6 +650,41 @@ pub fn parse_args(args: [str]) -> Options fails { CliError } {
                 } else if ch == 0x65u8 { // 'e'
                     set_mode(mut opts, .Explode)?
                     continue(j + 1)
+                } else if ch == 0x55u8 { // 'U'
+                    set_optimize(mut opts, .Unoptimize)?
+                    continue(j + 1)
+                } else if ch == 0x4Fu8 { // 'O'
+                    if j + 1 < arg.len() {
+                        let rest = arg[(j + 1)..arg.len()]
+                        if rest == "keep-empty" {
+                            opts.keep_empty = true
+                            break i + 1
+                        } else if rest == "no-keep-empty" {
+                            opts.keep_empty = false
+                            break i + 1
+                        } else {
+                            let next_b = arg.byte(j + 1)
+                            if next_b == 0x30u8 { // '0'
+                                set_optimize(mut opts, .None)?
+                                continue(j + 2)
+                            } else if next_b == 0x31u8 { // '1'
+                                set_optimize(mut opts, .Level1)?
+                                continue(j + 2)
+                            } else if next_b == 0x32u8 { // '2'
+                                set_optimize(mut opts, .Level2)?
+                                continue(j + 2)
+                            } else if next_b == 0x33u8 { // '3'
+                                set_optimize(mut opts, .Level3)?
+                                continue(j + 2)
+                            } else {
+                                set_optimize(mut opts, .Level1)?
+                                continue(j + 1)
+                            }
+                        }
+                    } else {
+                        set_optimize(mut opts, .Level1)?
+                        break i + 1
+                    }
                 } else if ch == 0x6Cu8 { // 'l' (optional attached arg)
                     opts.set_loop = true
                     if j + 1 < arg.len() {
@@ -732,6 +823,11 @@ Options:
   -n, --name TEXT               Set next frame's name
       --no-extensions           Remove non-comment extension blocks
       --no-names                Remove frame name extensions
+  -U, --unoptimize              Unoptimize frames to full canvas
+  -O[LEVEL], --optimize[=LEVEL] Optimize GIF (0, 1, 2, 3; default 1)
+  -Okeep-empty                  Keep empty/identical frames when optimizing
+      --no-optimize             Disable optimization (-O0)
+      --conserve-memory         Use rolling canvas memory (default)
   -h, --help                    Print this message and exit
       --version                 Print version number and exit
 
@@ -885,4 +981,22 @@ test "parse_frame_spec names and actions" {
 
     assert (try parse_args(["a.gif", "--delete"])).is_err()
     assert (try parse_args(["a.gif", "--replace", "#0"])).is_err()
+}
+
+test "parse_args optimize and unoptimize flags" {
+    let o1 = parse_args(["-O", "a.gif"])?
+    assert o1.optimize == .Level1
+    let o2 = parse_args(["-O2", "-Okeep-empty", "--conserve-memory", "a.gif"])?
+    assert o2.optimize == .Level2
+    assert o2.keep_empty
+    assert o2.conserve_memory
+    let o3 = parse_args(["--optimize=3", "a.gif"])?
+    assert o3.optimize == .Level3
+    let o0 = parse_args(["-O3", "-O0", "a.gif"])?
+    assert o0.optimize == .None
+    let ou = parse_args(["-U", "a.gif"])?
+    assert ou.optimize == .Unoptimize
+    assert (try parse_args(["-U", "-O1", "a.gif"])).is_err()
+    assert (try parse_args(["-O2", "--unoptimize", "a.gif"])).is_err()
+    assert (try parse_args(["--optimize=9", "a.gif"])).is_err()
 }

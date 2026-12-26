@@ -2,7 +2,7 @@ namespace bgifsicle.gif
 
 /// Decodes GIF LZW compressed image data (LSB-first bit stream).
 /// `min_code_size` is normally in 2..=8.
-priv fn lzw_decode(min_code_size: u8, compressed: [u8], expected_pixels: u64) -> Vec<u8> fails { GifError } {
+pub fn lzw_decode(min_code_size: u8, compressed: [u8], expected_pixels: u64) -> Vec<u8> fails { GifError } {
     if min_code_size < 2 || min_code_size > 11 {
         fail .InvalidLzwCodeSize { size: min_code_size }
     }
@@ -126,7 +126,7 @@ priv fn lzw_decode(min_code_size: u8, compressed: [u8], expected_pixels: u64) ->
 }
 
 /// Encodes pixel indices into GIF LZW compressed bytes (LSB-first bit stream).
-priv fn lzw_encode(min_code_size: u8, pixels: [u8]) -> Vec<u8> fails { GifError } {
+pub fn lzw_encode(min_code_size: u8, pixels: [u8]) -> Vec<u8> fails { GifError } {
     if min_code_size < 2 || min_code_size > 11 {
         fail .InvalidLzwCodeSize { size: min_code_size }
     }

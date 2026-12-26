@@ -35,6 +35,30 @@ priv fn format_explode_path(base: str, index: u64) -> str {
     }
 }
 
+priv fn maybe_optimize(g: gif.GifFile, opts: cli.Options) -> gif.GifFile fails { gif.GifError } {
+    gif.apply_optimize(g, opts.optimize, opts.keep_empty)?
+}
+
+priv fn explode_single_gif(
+    source_gif: gif.GifFile,
+    path: str,
+    frame_specs: [cli.FrameSpec],
+    opts: cli.Options,
+    mut prepared: Vec<(str, Vec<u8>)>,
+) fails { cli.CliError, gif.GifError } {
+    let selected = cli.select_frame_indices_for_gif(frame_specs, source_gif.frames.view_of())?
+    for fi in selected {
+        let out_path = format_explode_path(path, fi)
+        let s = cli.apply_single_frame(source_gif, fi, opts)?
+        let final_s = if opts.optimize != .None && opts.optimize != .Unoptimize {
+            maybe_optimize(s, opts)?
+        } else {
+            s
+        }
+        prepared.push((out_path, gif.encode_gif(final_s)))
+    }
+}
+
 priv fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let opts = try {
         cli.parse_args(args)?
@@ -184,9 +208,11 @@ priv fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
             for i in 0..decoded_gifs.len() {
                 let path = inputs_spec[i].path
                 let updated = try {
-                    cli.apply_ops_with_actions(decoded_gifs.view_of()[i..(i + 1)], inputs_spec.view_of()[i..(i + 1)], action_gifs.view_of(), opts)?
+                    let base = cli.apply_ops_with_actions(decoded_gifs.view_of()[i..(i + 1)], inputs_spec.view_of()[i..(i + 1)], action_gifs.view_of(), opts)?
+                    maybe_optimize(base, opts)?
                 } catch {
                     cli.CliError { msg } => return die("$path: $msg"),
+                    e => return die("$path: ${e.message()}"),
                 }
                 prepared.push((path.clone(), gif.encode_gif(updated)))
             }
@@ -207,34 +233,43 @@ priv fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
                 let path = inputs_spec[i].path
                 if !opts.actions.is_empty() {
                     let updated = try {
-                        cli.apply_ops_with_actions(decoded_gifs.view_of()[i..(i + 1)], inputs_spec.view_of()[i..(i + 1)], action_gifs.view_of(), opts)?
+                        let base = cli.apply_ops_with_actions(decoded_gifs.view_of()[i..(i + 1)], inputs_spec.view_of()[i..(i + 1)], action_gifs.view_of(), opts)?
+                        if opts.optimize == .Unoptimize {
+                            gif.unoptimize_gif(base)?
+                        } else {
+                            base
+                        }
                     } catch {
                         cli.CliError { msg } => return die("$path: $msg"),
+                        e => return die("$path: ${e.message()}"),
                     }
                     let no_edit_opts = cli.Options.default()
                     for fi in 0..updated.frames.len() {
                         let out_path = format_explode_path(path, fi)
                         let single = try {
-                            cli.apply_single_frame(updated, fi, no_edit_opts)?
+                            let s = cli.apply_single_frame(updated, fi, no_edit_opts)?
+                            if opts.optimize != .None && opts.optimize != .Unoptimize {
+                                maybe_optimize(s, opts)?
+                            } else {
+                                s
+                            }
                         } catch {
                             cli.CliError { msg } => return die("$path: $msg"),
+                            e => return die("$path: ${e.message()}"),
                         }
                         prepared.push((out_path, gif.encode_gif(single)))
                     }
                 } else {
-                    let selected = try {
-                        cli.select_frame_indices_for_gif(inputs_spec[i].frame_specs.view_of(), decoded_gifs[i].frames.view_of())?
+                    try {
+                        if opts.optimize == .Unoptimize {
+                            let u = gif.unoptimize_gif(decoded_gifs[i])?
+                            explode_single_gif(u, path, inputs_spec[i].frame_specs.view_of(), opts, mut prepared)?
+                        } else {
+                            explode_single_gif(decoded_gifs[i], path, inputs_spec[i].frame_specs.view_of(), opts, mut prepared)?
+                        }
                     } catch {
                         cli.CliError { msg } => return die("$path: $msg"),
-                    }
-                    for fi in selected {
-                        let out_path = format_explode_path(path, fi)
-                        let single = try {
-                            cli.apply_single_frame(decoded_gifs[i], fi, opts)?
-                        } catch {
-                            cli.CliError { msg } => return die("$path: $msg"),
-                        }
-                        prepared.push((out_path, gif.encode_gif(single)))
+                        e => return die("$path: ${e.message()}"),
                     }
                 }
             }
@@ -250,9 +285,11 @@ priv fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         },
         _ => {
             let merged = try {
-                cli.apply_ops_with_actions(decoded_gifs, inputs_spec, action_gifs.view_of(), opts)?
+                let base = cli.apply_ops_with_actions(decoded_gifs, inputs_spec, action_gifs.view_of(), opts)?
+                maybe_optimize(base, opts)?
             } catch {
                 cli.CliError { msg } => return die(msg),
+                e => return die(e.message()),
             }
 
             let encoded = gif.encode_gif(merged)
