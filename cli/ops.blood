@@ -8,55 +8,6 @@ priv fn resolve_index(idx: i64, count: u64) -> i64 {
     }
 }
 
-/// Resolves a list of FrameSpecs against `frame_count` frames, returning indices in order.
-pub fn select_frame_indices(specs: [FrameSpec], frame_count: u64) -> Vec<u64> fails { CliError } {
-    if specs.is_empty() {
-        let all: Vec<u64> = Vec.with_capacity<u64>(frame_count)
-        for i in 0..frame_count {
-            all.push(i)
-        }
-        return all
-    }
-    let out: Vec<u64> = []
-    for spec in specs {
-        match spec {
-            .Index(raw) => {
-                let r = resolve_index(raw, frame_count)
-                if r < 0 || r >= frame_count.to_i64() {
-                    fail CliError { msg: "frame #$raw out of range (image has $frame_count frames)" }
-                }
-                out.push(r.to_u64())
-            },
-            .Range { start, end } => {
-                let lo: i64 = match start {
-                    .Some(s) => resolve_index(s, frame_count),
-                    .None => 0i64,
-                }
-                let hi: i64 = match end {
-                    .Some(e) => resolve_index(e, frame_count),
-                    .None => frame_count.to_i64() - 1,
-                }
-                if frame_count == 0 {
-                    continue
-                }
-                let clo = std.num.max(lo, 0i64)
-                let chi = std.num.min(hi, frame_count.to_i64() - 1)
-                if clo <= chi {
-                    let cur = clo
-                    while cur <= chi {
-                        out.push(cur.to_u64())
-                        cur = cur + 1
-                    }
-                }
-            },
-            .Name(name) => {
-                fail CliError { msg: "cannot resolve frame name '#$name' without frame metadata" }
-            },
-        }
-    }
-    out
-}
-
 /// Resolves a list of FrameSpecs (including `#name`) against `frames`, returning indices in order.
 pub fn select_frame_indices_for_gif(specs: [FrameSpec], frames: [bgifsicle.gif.Frame]) -> Vec<u64> fails { CliError } {
     let frame_count = frames.len()
@@ -594,11 +545,6 @@ pub fn apply_ops_with_actions(
     }
 }
 
-/// Applies frame selection, multi-file merging, and metadata edits without frame-change actions.
-pub fn apply_ops(inputs: [bgifsicle.gif.GifFile], specs: [InputSpec], opts: Options) -> bgifsicle.gif.GifFile fails { CliError } {
-    apply_ops_with_actions(inputs, specs, [], opts)?
-}
-
 /// Extracts a single frame into a standalone GifFile for `--explode`, preserving
 /// logical screen dimensions and loop count while applying metadata edits.
 pub fn apply_single_frame(g: bgifsicle.gif.GifFile, frame_index: u64, opts: Options) -> bgifsicle.gif.GifFile fails { CliError } {
@@ -648,13 +594,39 @@ pub fn apply_single_frame(g: bgifsicle.gif.GifFile, frame_index: u64, opts: Opti
     }
 }
 
-test "select_frame_indices resolves positive, negative, and open ranges" {
-    assert (select_frame_indices([], 4)?) == [0u64, 1u64, 2u64, 3u64]
-    assert (select_frame_indices([.Index(1)], 4)?) == [1u64]
-    assert (select_frame_indices([.Index(-1)], 4)?) == [3u64]
-    assert (select_frame_indices([.Range { start: .Some(1), end: .Some(2) }], 4)?) == [1u64, 2u64]
-    assert (select_frame_indices([.Range { start: .Some(2), end: .None }], 4)?) == [2u64, 3u64]
-    assert (select_frame_indices([.Range { start: .Some(-2), end: .None }], 4)?) == [2u64, 3u64]
-    let bad = try select_frame_indices([.Index(10)], 4)
-    assert bad.is_err()
+priv fn dummy_frame(name: Option<str>) -> bgifsicle.gif.Frame {
+    let exts: Vec<bgifsicle.gif.ExtensionBlock> = match name {
+        .Some(nm) => [bgifsicle.gif.make_name_extension(nm)],
+        .None => [],
+    }
+    bgifsicle.gif.Frame {
+        left: 0u16,
+        top: 0u16,
+        width: 1u16,
+        height: 1u16,
+        interlaced: false,
+        sorted: false,
+        local_color_table: .None,
+        gce: .None,
+        leading_extensions: exts,
+        image_data: bgifsicle.gif.ImageData { lzw_min_code_size: 2u8, raw_sub_blocks: [] },
+    }
+}
+
+test "select_frame_indices_for_gif resolves indices, ranges, and names" {
+    let frames: Vec<bgifsicle.gif.Frame> = [
+        dummy_frame(.Some("hero")),
+        dummy_frame(.None),
+        dummy_frame(.Some("mid")),
+        dummy_frame(.Some("end")),
+    ]
+    assert (select_frame_indices_for_gif([], frames)?) == [0u64, 1u64, 2u64, 3u64]
+    assert (select_frame_indices_for_gif([.Index(1)], frames)?) == [1u64]
+    assert (select_frame_indices_for_gif([.Index(-1)], frames)?) == [3u64]
+    assert (select_frame_indices_for_gif([.Range { start: .Some(1), end: .Some(2) }], frames)?) == [1u64, 2u64]
+    assert (select_frame_indices_for_gif([.Range { start: .Some(2), end: .None }], frames)?) == [2u64, 3u64]
+    assert (select_frame_indices_for_gif([.Range { start: .Some(-2), end: .None }], frames)?) == [2u64, 3u64]
+    assert (select_frame_indices_for_gif([.Name("mid")], frames)?) == [2u64]
+    assert (try select_frame_indices_for_gif([.Name("missing")], frames)).is_err()
+    assert (try select_frame_indices_for_gif([.Index(10)], frames)).is_err()
 }
