@@ -15,10 +15,6 @@ pub fn ColorTable.len(ct: ColorTable) -> u64 {
     ct.colors.len()
 }
 
-pub fn ColorTable.is_empty(ct: ColorTable) -> bool {
-    ct.colors.is_empty()
-}
-
 pub fn ColorTable.equals(a: ColorTable, b: ColorTable) -> bool {
     if a.colors.len() != b.colors.len() {
         return false
@@ -77,26 +73,6 @@ pub struct ImageData {
     pub lzw_min_code_size: u8
     /// Raw wire sub-blocks (`[len][bytes...]* 0x00`). Empty when decoded in info-only mode.
     pub raw_sub_blocks: Vec<u8>
-}
-
-pub fn ImageData.compressed_bytes(img: ImageData) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(img.raw_sub_blocks.len())
-    let raw = img.raw_sub_blocks.view_of()
-    let pos: u64 = 0
-    while pos < raw.len() {
-        let size = raw[pos].to_u64()
-        pos = pos + 1
-        if size == 0 {
-            break
-        }
-        let end = pos + size
-        if end > raw.len() {
-            break
-        }
-        out.push_bytes(raw[pos..end])
-        pos = end
-    }
-    out.into_vec()
 }
 
 pub struct Frame {
