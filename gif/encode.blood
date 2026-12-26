@@ -1,0 +1,159 @@
+namespace bgifsicle.gif
+
+priv fn write_color_table(mut w: std.bytes.Writer, ct: ColorTable) {
+    let bits = ct.size_bits()
+    let target_len: u64 = 1u64 << (bits.to_u64() + 1)
+    for i in 0..target_len {
+        if i < ct.colors.len() {
+            let c = ct.colors[i]
+            w.push_u8(c.r)
+            w.push_u8(c.g)
+            w.push_u8(c.b)
+        } else {
+            w.push_u8(0u8)
+            w.push_u8(0u8)
+            w.push_u8(0u8)
+        }
+    }
+}
+
+priv fn write_sub_blocks(mut w: std.bytes.Writer, blocks: [Vec<u8>]) {
+    for blk in blocks {
+        if !blk.is_empty() {
+            let len = blk.len()
+            // Guard against sub-blocks larger than 255 bytes
+            if len <= 255 {
+                w.push_u8(len.to_u8())
+                w.push_bytes(blk)
+            } else {
+                let rechunked = pack_sub_blocks(blk)
+                for chunk in rechunked {
+                    w.push_u8(chunk.len().to_u8())
+                    w.push_bytes(chunk)
+                }
+            }
+        }
+    }
+    w.push_u8(0u8)
+}
+
+priv fn write_extension(mut w: std.bytes.Writer, ext: ExtensionBlock) {
+    w.push_u8(0x21u8)
+    w.push_u8(ext.label)
+    write_sub_blocks(mut w, ext.sub_blocks)
+}
+
+priv fn write_gce(mut w: std.bytes.Writer, gce: GraphicControlExt) {
+    w.push_u8(0x21u8)
+    w.push_u8(0xF9u8)
+    w.push_u8(4u8)
+    let trans_bit: u8 = if gce.transparent_index.is_some() { 1u8 } else { 0u8 }
+    let user_bit: u8 = if gce.user_input { 2u8 } else { 0u8 }
+    let packed: u8 = ((gce.disposal & 0x07u8) << 2) | user_bit | trans_bit
+    w.push_u8(packed)
+    w.push_u16_le(gce.delay_cs)
+    let trans_idx: u8 = gce.transparent_index ?? 0u8
+    w.push_u8(trans_idx)
+    w.push_u8(0u8)
+}
+
+priv fn write_netscape_loop(mut w: std.bytes.Writer, loop_count: LoopCount) {
+    let val: u16 = match loop_count {
+        .None => return,
+        .Forever => 0u16,
+        .Count(n) => n,
+    }
+    w.push_u8(0x21u8)
+    w.push_u8(0xFFu8)
+    w.push_u8(11u8)
+    w.push_bytes(b"NETSCAPE2.0")
+    w.push_u8(3u8)
+    w.push_u8(1u8)
+    w.push_u16_le(val)
+    w.push_u8(0u8)
+}
+
+priv fn needs_gif89a(gif: GifFile) -> bool {
+    if gif.version == .V89a {
+        return true
+    }
+    if gif.loop_count != .None {
+        return true
+    }
+    if !gif.trailing_extensions.is_empty() {
+        return true
+    }
+    for f in gif.frames {
+        if f.gce.is_some() || !f.leading_extensions.is_empty() {
+            return true
+        }
+    }
+    false
+}
+
+/// Serializes a GifFile back to GIF87a/GIF89a bytes using raw LZW passthrough.
+pub fn encode_gif(gif: GifFile) -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    if needs_gif89a(gif) {
+        w.push_bytes(b"GIF89a")
+    } else {
+        w.push_bytes(b"GIF87a")
+    }
+
+    w.push_u16_le(gif.screen.width)
+    w.push_u16_le(gif.screen.height)
+
+    let gct_flag: u8 = if gif.screen.global_color_table.is_some() { 0x80u8 } else { 0u8 }
+    let color_res: u8 = (gif.screen.color_resolution & 0x07u8) << 4
+    let sorted_bit: u8 = if gif.screen.sorted { 0x08u8 } else { 0u8 }
+    let gct_bits: u8 = match gif.screen.global_color_table {
+        .Some(ct) => ct.size_bits(),
+        .None => 0u8,
+    }
+    w.push_u8(gct_flag | color_res | sorted_bit | gct_bits)
+    w.push_u8(gif.screen.bg_color_index)
+    w.push_u8(gif.screen.pixel_aspect_ratio)
+
+    if gif.screen.global_color_table is .Some(ct) {
+        write_color_table(mut w, ct)
+    }
+
+    write_netscape_loop(mut w, gif.loop_count)
+
+    for frame in gif.frames {
+        for ext in frame.leading_extensions {
+            write_extension(mut w, ext)
+        }
+        if frame.gce is .Some(gce) {
+            write_gce(mut w, gce)
+        }
+        w.push_u8(0x2Cu8)
+        w.push_u16_le(frame.left)
+        w.push_u16_le(frame.top)
+        w.push_u16_le(frame.width)
+        w.push_u16_le(frame.height)
+
+        let lct_flag: u8 = if frame.local_color_table.is_some() { 0x80u8 } else { 0u8 }
+        let interlace_bit: u8 = if frame.interlaced { 0x40u8 } else { 0u8 }
+        let lct_sorted_bit: u8 = if frame.sorted { 0x20u8 } else { 0u8 }
+        let lct_bits: u8 = match frame.local_color_table {
+            .Some(ct) => ct.size_bits(),
+            .None => 0u8,
+        }
+        w.push_u8(lct_flag | interlace_bit | lct_sorted_bit | lct_bits)
+
+        if frame.local_color_table is .Some(ct) {
+            write_color_table(mut w, ct)
+        }
+
+        w.push_u8(frame.image_data.lzw_min_code_size)
+        write_sub_blocks(mut w, frame.image_data.sub_blocks)
+    }
+
+    for ext in gif.trailing_extensions {
+        write_extension(mut w, ext)
+    }
+
+    w.push_u8(0x3Bu8)
+    w.into_vec()
+}

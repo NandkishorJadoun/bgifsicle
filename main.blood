@@ -1,13 +1,128 @@
 namespace bgifsicle
 
-pub fn greet() -> str {
-    "hello from bgifsicle\n"
+priv fn die(msg: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("bgifsicle: $msg")
+    1u8
 }
 
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out(greet())?
+priv fn read_input(path: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if path == "-" {
+        let bytes = std.sys.Stdio.read_all_bytes(std.u64.MAX)?
+        bytes.into_vec()
+    } else {
+        std.sys.Fs.read(path)?
+    }
 }
 
-test "greets" {
-    assert greet() == "hello from bgifsicle\n"
+priv fn write_output(path: Option<str>, data: [u8]) -> () needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    match path {
+        .Some(p) if p != "-" => {
+            let b = std.bytes.Bytes.with_capacity(data.len())
+            b.push_bytes(data)
+            std.sys.Fs.write(p, b.into_vec())?
+        },
+        _ => {
+            std.sys.Stdio.write_out(data)?
+        },
+    }
+}
+
+priv fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let opts = try {
+        cli.parse_args(args)?
+    } catch {
+        cli.CliError { msg } => return die(msg),
+    }
+
+    if opts.show_help {
+        try {
+            std.sys.Stdio.write_out(cli.help_text())?
+            return 0u8
+        } catch {
+            e => return die("$e"),
+        }
+    }
+
+    if opts.show_version {
+        try {
+            std.sys.Stdio.write_out("bgifsicle 0.1.0\n")?
+            return 0u8
+        } catch {
+            e => return die("$e"),
+        }
+    }
+
+    // Default to stdin if no input files were specified
+    let inputs_spec: Vec<cli.InputSpec> = if opts.inputs.is_empty() {
+        [cli.InputSpec { path: "-", frame_specs: [] }]
+    } else {
+        opts.inputs
+    }
+
+    let decoded_gifs: Vec<gif.GifFile> = Vec.with_capacity<gif.GifFile>(inputs_spec.len())
+    for spec in inputs_spec {
+        let raw = try {
+            read_input(spec.path)?
+        } catch {
+            e => return die("${spec.path}: $e"),
+        }
+        let g = try {
+            gif.decode_gif(raw)?
+        } catch {
+            e => return die("${spec.path}: ${e.message()}"),
+        }
+        decoded_gifs.push(g)
+    }
+
+    // -I / --info: if info_count == 1, print to stdout and exit without writing GIF.
+    // If info_count >= 2 (-I -I), print to stderr and still emit output GIF.
+    if opts.info_count > 0 {
+        for i in 0..decoded_gifs.len() {
+            let label = if inputs_spec[i].path == "-" { "<stdin>" } else { inputs_spec[i].path }
+            let info_text = cli.format_info(label, decoded_gifs[i])
+            if opts.info_count >= 2 {
+                std.sys.Stdio.eprintln(info_text)
+            } else {
+                try {
+                    std.sys.Stdio.write_out(info_text)?
+                } catch {
+                    e => return die("$e"),
+                }
+            }
+        }
+        if opts.info_count == 1 {
+            return 0u8
+        }
+    }
+
+    let merged = try {
+        cli.apply_ops(decoded_gifs, inputs_spec, opts)?
+    } catch {
+        cli.CliError { msg } => return die(msg),
+    }
+
+    let encoded = gif.encode_gif(merged)
+    try {
+        write_output(opts.output_path, encoded)?
+    } catch {
+        e => return die("$e"),
+    }
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let raw_args = std.os.args()
+        run_cli(raw_args)
+    }
+}
+
+test "cli help text mentions key flags" {
+    let h = cli.help_text()
+    assert h.contains("--info")
+    assert h.contains("--delay")
+    assert h.contains("--loopcount")
+    assert h.contains("--comment")
+    assert h.contains("--no-comments")
+    assert h.contains("--output")
 }

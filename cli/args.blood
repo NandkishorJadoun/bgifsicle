@@ -1,0 +1,355 @@
+namespace bgifsicle.cli
+
+@derive(Show)
+pub struct CliError {
+    pub msg: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum FrameSpec {
+    Index(i64),
+    Range { start: Option<i64>, end: Option<i64> },
+}
+
+pub struct InputSpec {
+    pub path: str // "-" means stdin
+    pub frame_specs: Vec<FrameSpec>
+}
+
+pub struct Options {
+    pub info_count: u64
+    pub show_help: bool
+    pub show_version: bool
+    pub output_path: Option<str>
+    pub delay_cs: Option<u16>
+    pub set_loop: bool
+    pub loop_count: bgifsicle.gif.LoopCount
+    pub clear_comments: bool
+    pub add_comments: Vec<str>
+    pub inputs: Vec<InputSpec>
+}
+
+pub fn Options.default() -> Options {
+    Options {
+        info_count: 0,
+        show_help: false,
+        show_version: false,
+        output_path: .None,
+        delay_cs: .None,
+        set_loop: false,
+        loop_count: .None,
+        clear_comments: false,
+        add_comments: [],
+        inputs: [],
+    }
+}
+
+priv fn parse_i64_strict(s: str) -> i64 fails { CliError } {
+    if s.is_empty() {
+        fail CliError { msg: "expected integer" }
+    }
+    try {
+        std.num.parse_i64(s)?
+    } catch {
+        _ => fail CliError { msg: "invalid integer '$s'" },
+    }
+}
+
+priv fn parse_u16_strict(s: str, label: str) -> u16 fails { CliError } {
+    let v = try {
+        std.num.parse_u64(s)?
+    } catch {
+        _ => fail CliError { msg: "invalid $label '$s'" },
+    }
+    if v > 65535 {
+        fail CliError { msg: "$label '$s' out of range (0..65535)" }
+    }
+    v.to_u16()
+}
+
+/// Parses a gifsicle frame spec body (WITHOUT the leading `#`):
+/// `N`, `-N`, `A-B`, `A-`, `-B`.
+pub fn parse_frame_spec(spec: str) -> FrameSpec fails { CliError } {
+    if spec.is_empty() {
+        fail CliError { msg: "empty frame specification '#'" }
+    }
+    // Look for a range separator `-` that isn't a leading negative sign.
+    // Cases:
+    //   "0"      -> Index(0)
+    //   "-1"     -> Index(-1)
+    //   "0-3"    -> Range(Some(0), Some(3))
+    //   "2-"     -> Range(Some(2), None)
+    //   "-3-"    -> Range(Some(-3), None)
+    //   "-3--1"  -> Range(Some(-3), Some(-1))
+    //   "--2"    -> Range(None, Some(-2))
+    let len = spec.len()
+    let sep_pos: Option<u64> = loop (i: u64 = 1) {
+        if i >= len {
+            break .None
+        }
+        if spec.byte(i) == 0x2Du8 { // '-'
+            break .Some(i)
+        }
+        continue(i + 1)
+    }
+
+    match sep_pos {
+        .None => {
+            let idx = parse_i64_strict(spec)?
+            .Index(idx)
+        },
+        .Some(pos) => {
+            let left = spec[0..pos]
+            let right = spec[(pos + 1)..len]
+            if left == "-" && right.is_empty() {
+                fail CliError { msg: "invalid frame specification '#$spec'" }
+            }
+            let start: Option<i64> = if left.is_empty() {
+                .None
+            } else if left == "-" && !right.is_empty() {
+                // e.g. "-3-" starts at -3? No, sep_pos >= 1 so left == "-" means input started with "--"
+                // Wait: for "--2", left is "-", right is "2" -> Range(None, Some(-2))!
+                let neg = parse_i64_strict(right)?
+                return .Range { start: .None, end: .Some(-neg) }
+            } else {
+                .Some(parse_i64_strict(left)?)
+            }
+            let end: Option<i64> = if right.is_empty() {
+                .None
+            } else {
+                .Some(parse_i64_strict(right)?)
+            }
+            .Range { start, end }
+        },
+    }
+}
+
+priv fn parse_loopcount_val(s: str) -> bgifsicle.gif.LoopCount fails { CliError } {
+    if s.is_empty() || s == "forever" {
+        return .Forever
+    }
+    let n = parse_u16_strict(s, "loopcount")?
+    if n == 0 {
+        .Forever
+    } else {
+        .Count(n)
+    }
+}
+
+priv fn add_frame_spec(mut opts: Options, spec: FrameSpec) fails { CliError } {
+    if opts.inputs.is_empty() {
+        // Standalone `#spec` before any file applies to stdin
+        opts.inputs.push(InputSpec { path: "-", frame_specs: [spec] })
+    } else {
+        let last_idx = opts.inputs.len() - 1
+        opts.inputs[last_idx].frame_specs.push(spec)
+    }
+}
+
+/// Parses command-line arguments (excluding argv[0]).
+pub fn parse_args(args: [str]) -> Options fails { CliError } {
+    let opts = Options.default()
+    let end_of_opts = false
+    loop (i: u64 = 0) {
+        if i >= args.len() {
+            break opts
+        }
+        let arg = args[i]
+
+        if !end_of_opts && arg == "--" {
+            end_of_opts = true
+            continue(i + 1)
+        }
+
+        if !end_of_opts && arg.starts_with("--") {
+            if arg == "--help" {
+                opts.show_help = true
+                continue(i + 1)
+            } else if arg == "--version" {
+                opts.show_version = true
+                continue(i + 1)
+            } else if arg == "--info" {
+                opts.info_count = opts.info_count + 1
+                continue(i + 1)
+            } else if arg == "--no-info" {
+                opts.info_count = 0
+                continue(i + 1)
+            } else if arg == "--no-comments" {
+                opts.clear_comments = true
+                opts.add_comments = []
+                continue(i + 1)
+            } else if arg == "--no-loopcount" {
+                opts.set_loop = true
+                opts.loop_count = .None
+                continue(i + 1)
+            } else if arg == "--output" {
+                if i + 1 >= args.len() {
+                    fail CliError { msg: "option '--output' requires an argument" }
+                }
+                opts.output_path = .Some(args[i + 1].clone())
+                continue(i + 2)
+            } else if arg.starts_with("--output=") {
+                opts.output_path = .Some(arg[9..arg.len()].clone())
+                continue(i + 1)
+            } else if arg == "--delay" {
+                if i + 1 >= args.len() {
+                    fail CliError { msg: "option '--delay' requires an argument" }
+                }
+                opts.delay_cs = .Some(parse_u16_strict(args[i + 1], "delay")?)
+                continue(i + 2)
+            } else if arg.starts_with("--delay=") {
+                opts.delay_cs = .Some(parse_u16_strict(arg[8..arg.len()], "delay")?)
+                continue(i + 1)
+            } else if arg == "--loopcount" {
+                opts.set_loop = true
+                opts.loop_count = .Forever
+                continue(i + 1)
+            } else if arg.starts_with("--loopcount=") {
+                opts.set_loop = true
+                opts.loop_count = parse_loopcount_val(arg[12..arg.len()])?
+                continue(i + 1)
+            } else if arg == "--comment" {
+                if i + 1 >= args.len() {
+                    fail CliError { msg: "option '--comment' requires an argument" }
+                }
+                opts.add_comments.push(args[i + 1].clone())
+                continue(i + 2)
+            } else if arg.starts_with("--comment=") {
+                opts.add_comments.push(arg[10..arg.len()].clone())
+                continue(i + 1)
+            } else {
+                fail CliError { msg: "unrecognized option '$arg'" }
+            }
+        } else if !end_of_opts && arg.starts_with("-") && arg.len() > 1 {
+            // Short option(s)
+            if arg == "-h" {
+                opts.show_help = true
+                continue(i + 1)
+            } else if arg == "-I" {
+                opts.info_count = opts.info_count + 1
+                continue(i + 1)
+            } else if arg == "-II" {
+                opts.info_count = opts.info_count + 2
+                continue(i + 1)
+            } else if arg == "-o" {
+                if i + 1 >= args.len() {
+                    fail CliError { msg: "option '-o' requires an argument" }
+                }
+                opts.output_path = .Some(args[i + 1].clone())
+                continue(i + 2)
+            } else if arg.starts_with("-o") {
+                opts.output_path = .Some(arg[2..arg.len()].clone())
+                continue(i + 1)
+            } else if arg == "-d" {
+                if i + 1 >= args.len() {
+                    fail CliError { msg: "option '-d' requires an argument" }
+                }
+                opts.delay_cs = .Some(parse_u16_strict(args[i + 1], "delay")?)
+                continue(i + 2)
+            } else if arg.starts_with("-d") {
+                opts.delay_cs = .Some(parse_u16_strict(arg[2..arg.len()], "delay")?)
+                continue(i + 1)
+            } else if arg == "-l" {
+                opts.set_loop = true
+                opts.loop_count = .Forever
+                continue(i + 1)
+            } else if arg.starts_with("-l") {
+                opts.set_loop = true
+                opts.loop_count = parse_loopcount_val(arg[2..arg.len()])?
+                continue(i + 1)
+            } else if arg == "-c" {
+                if i + 1 >= args.len() {
+                    fail CliError { msg: "option '-c' requires an argument" }
+                }
+                opts.add_comments.push(args[i + 1].clone())
+                continue(i + 2)
+            } else if arg.starts_with("-c") {
+                opts.add_comments.push(arg[2..arg.len()].clone())
+                continue(i + 1)
+            } else {
+                fail CliError { msg: "unrecognized option '$arg'" }
+            }
+        } else if !end_of_opts && arg.starts_with("#") {
+            let spec = parse_frame_spec(arg[1..arg.len()])?
+            add_frame_spec(mut opts, spec)?
+            continue(i + 1)
+        } else {
+            // File path, possibly with trailing `#spec` (e.g. `file.gif#0-3`)
+            let hash_opt: Option<u64> = try {
+                .Some(arg.find("#")?)
+            } catch {
+                _ => .None,
+            }
+            match hash_opt {
+                .Some(pos) if pos > 0 && !end_of_opts => {
+                    let path = arg[0..pos].clone()
+                    let spec = parse_frame_spec(arg[(pos + 1)..arg.len()])?
+                    opts.inputs.push(InputSpec { path, frame_specs: [spec] })
+                },
+                _ => {
+                    opts.inputs.push(InputSpec { path: arg.clone(), frame_specs: [] })
+                },
+            }
+            continue(i + 1)
+        }
+    }
+}
+
+pub fn help_text() -> str {
+    "bgifsicle 0.1.0 - GIF inspection and lossless editing in Blood
+
+Usage: bgifsicle [OPTION | FILE | FRAME]...
+
+Options:
+  -I, --info                    Print info about input GIFs (-I -I to stderr)
+  -o, --output FILE             Write output to FILE (default: stdout)
+  -d, --delay TIME              Set frame delay to TIME (in 1/100 sec)
+  -l, --loopcount[=N]           Set loop count to N or 'forever' (default: forever)
+      --no-loopcount            Remove loop count extension
+  -c, --comment TEXT            Add a comment before the first frame
+      --no-comments             Remove existing comments from inputs
+  -h, --help                    Print this message and exit
+      --version                 Print version number and exit
+
+Frame selection (after input file):
+  #N, #-N, #A-B, #A-, #-B        Select frames (e.g. a.gif '#0' '#2-4')
+"
+}
+
+test "parse_frame_spec variants" {
+    assert (parse_frame_spec("0")?) == .Index(0)
+    assert (parse_frame_spec("-1")?) == .Index(-1)
+    assert (parse_frame_spec("0-3")?) == .Range { start: .Some(0), end: .Some(3) }
+    assert (parse_frame_spec("2-")?) == .Range { start: .Some(2), end: .None }
+    assert (parse_frame_spec("-3-")?) == .Range { start: .Some(-3), end: .None }
+    assert (parse_frame_spec("--2")?) == .Range { start: .None, end: .Some(-2) }
+    let bad = try parse_frame_spec("")
+    assert bad.is_err()
+}
+
+test "parse_args flags and specs" {
+    let opts = parse_args(["-I", "-d", "10", "--loopcount=3", "--no-comments", "-c", "hi", "a.gif", "#0-2", "-o", "out.gif"])?
+    assert opts.info_count == 1
+    assert opts.delay_cs == .Some(10u16)
+    assert opts.set_loop
+    assert opts.loop_count == .Count(3u16)
+    assert opts.clear_comments
+    assert opts.add_comments.len() == 1
+    assert opts.add_comments[0] == "hi"
+    assert opts.inputs.len() == 1
+    assert opts.inputs[0].path == "a.gif"
+    assert opts.inputs[0].frame_specs.len() == 1
+    assert opts.output_path == .Some("out.gif")
+}
+
+test "parse_args inline file#spec" {
+    let opts = parse_args(["anim.gif#0-1"])?
+    assert opts.inputs.len() == 1
+    assert opts.inputs[0].path == "anim.gif"
+    assert opts.inputs[0].frame_specs == [.Range { start: .Some(0), end: .Some(1) }]
+}
+
+test "parse_args rejects unknown flag" {
+    let r = try parse_args(["--bogus"])
+    assert r.is_err()
+}

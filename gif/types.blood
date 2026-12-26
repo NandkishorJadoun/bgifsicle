@@ -1,0 +1,181 @@
+namespace bgifsicle.gif
+
+@derive(Copy, Eq, Show)
+pub struct Rgb {
+    pub r: u8
+    pub g: u8
+    pub b: u8
+}
+
+pub struct ColorTable {
+    pub colors: Vec<Rgb>
+}
+
+pub fn ColorTable.len(ct: ColorTable) -> u64 {
+    ct.colors.len()
+}
+
+pub fn ColorTable.is_empty(ct: ColorTable) -> bool {
+    ct.colors.is_empty()
+}
+
+pub fn ColorTable.equals(a: ColorTable, b: ColorTable) -> bool {
+    if a.colors.len() != b.colors.len() {
+        return false
+    }
+    for i in 0..a.colors.len() {
+        if a.colors[i] != b.colors[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns the packed size bits (0..=7) representing 2^(bits + 1) entries.
+pub fn ColorTable.size_bits(ct: ColorTable) -> u8 {
+    let n = ct.colors.len()
+    loop (bits: u8 = 0, cap: u64 = 2) {
+        if cap >= n || bits >= 7 {
+            break bits
+        }
+        continue(bits + 1, cap * 2)
+    }
+}
+
+pub struct ScreenDescriptor {
+    pub width: u16
+    pub height: u16
+    pub color_resolution: u8
+    pub sorted: bool
+    pub bg_color_index: u8
+    pub pixel_aspect_ratio: u8
+    pub global_color_table: Option<ColorTable>
+}
+
+@derive(Copy, Eq, Show)
+pub struct GraphicControlExt {
+    pub disposal: u8
+    pub user_input: bool
+    pub transparent_index: Option<u8>
+    pub delay_cs: u16
+}
+
+pub struct ExtensionBlock {
+    pub label: u8
+    pub sub_blocks: Vec<Vec<u8>>
+}
+
+pub fn ExtensionBlock.payload(ext: ExtensionBlock) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for blk in ext.sub_blocks {
+        out.push_bytes(blk)
+    }
+    out.into_vec()
+}
+
+pub fn ExtensionBlock.is_comment(ext: ExtensionBlock) -> bool {
+    ext.label == 0xFEu8
+}
+
+pub struct ImageData {
+    pub lzw_min_code_size: u8
+    pub sub_blocks: Vec<Vec<u8>>
+}
+
+pub fn ImageData.compressed_bytes(img: ImageData) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for blk in img.sub_blocks {
+        out.push_bytes(blk)
+    }
+    out.into_vec()
+}
+
+pub struct Frame {
+    pub left: u16
+    pub top: u16
+    pub width: u16
+    pub height: u16
+    pub interlaced: bool
+    pub sorted: bool
+    pub local_color_table: Option<ColorTable>
+    pub gce: Option<GraphicControlExt>
+    pub leading_extensions: Vec<ExtensionBlock>
+    pub image_data: ImageData
+}
+
+@derive(Copy, Eq, Show)
+pub enum GifVersion {
+    V87a,
+    V89a,
+}
+
+@derive(Copy, Eq, Show)
+pub enum LoopCount {
+    None,
+    Forever,
+    Count(u16),
+}
+
+pub struct GifFile {
+    pub version: GifVersion
+    pub screen: ScreenDescriptor
+    pub loop_count: LoopCount
+    pub frames: Vec<Frame>
+    pub trailing_extensions: Vec<ExtensionBlock>
+}
+
+@derive(Show)
+pub enum GifError {
+    InvalidHeader,
+    UnexpectedEof,
+    InvalidBlock { label: u8 },
+    InvalidLzwCodeSize { size: u8 },
+    InvalidLzwData,
+    InvalidFormat { msg: str },
+}
+
+pub fn GifError.message(e: GifError) -> str {
+    match e {
+        .InvalidHeader => "not a GIF file (invalid GIF87a/GIF89a header)",
+        .UnexpectedEof => "unexpected end of GIF stream",
+        .InvalidBlock { label } => "unknown GIF block introducer 0x${label}",
+        .InvalidLzwCodeSize { size } => "invalid LZW minimum code size $size",
+        .InvalidLzwData => "corrupt LZW image data",
+        .InvalidFormat { msg } => msg.clone(),
+    }
+}
+
+pub fn format_extension_text(ext: ExtensionBlock) -> str {
+    let raw = ext.payload()
+    std.text.from_utf8_lossy(raw)
+}
+
+pub fn make_comment_extension(text: str) -> ExtensionBlock {
+    let bytes = std.bytes.of_str(text)
+    let sub_blocks = pack_sub_blocks(bytes)
+    ExtensionBlock { label: 0xFEu8, sub_blocks }
+}
+
+pub fn pack_sub_blocks(data: [u8]) -> Vec<Vec<u8>> {
+    let blocks: Vec<Vec<u8>> = []
+    let len = data.len()
+    loop (pos: u64 = 0) {
+        if pos >= len {
+            break blocks
+        }
+        let remain = len - pos
+        let chunk_len = if remain > 255 { 255 } else { remain }
+        let chunk = std.bytes.Bytes.with_capacity(chunk_len)
+        chunk.push_bytes(data[pos..(pos + chunk_len)])
+        blocks.push(chunk.into_vec())
+        continue(pos + chunk_len)
+    }
+}
+
+pub fn flatten_sub_blocks(blocks: [Vec<u8>]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for blk in blocks {
+        out.push_bytes(blk)
+    }
+    out.into_vec()
+}

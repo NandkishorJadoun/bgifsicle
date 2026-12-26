@@ -1,0 +1,97 @@
+namespace bgifsicle.cli
+
+priv fn format_delay_sec(delay_cs: u16) -> str {
+    let whole = delay_cs.to_u64() / 100
+    let frac = delay_cs.to_u64() % 100
+    let frac_str = if frac < 10 { "0$frac" } else { "$frac" }
+    "${whole}.${frac_str}s"
+}
+
+priv fn disposal_name(d: u8) -> str {
+    match d {
+        0 => "none",
+        1 => "asis",
+        2 => "background",
+        3 => "previous",
+        _ => "$d",
+    }
+}
+
+/// Formats GIF metadata in the style of `gifsicle 1.96 --info`.
+pub fn format_info(path: str, gif: bgifsicle.gif.GifFile) -> str {
+    let out = ""
+    let count = gif.frames.len()
+    let word = if count == 1 { "image" } else { "images" }
+    out.push("* $path $count $word\n")
+
+    out.push("  logical screen ${gif.screen.width}x${gif.screen.height}\n")
+
+    if gif.screen.global_color_table is .Some(gct) {
+        out.push("  global color table [${gct.len()}]\n")
+        out.push("  background ${gif.screen.bg_color_index}\n")
+    }
+
+    match gif.loop_count {
+        .Forever => out.push("  loop forever\n"),
+        .Count(n) => out.push("  loop count $n\n"),
+        .None => {},
+    }
+
+    for i in 0..count {
+        let f = gif.frames[i]
+        for ext in f.leading_extensions {
+            if ext.is_comment() {
+                let text = bgifsicle.gif.format_extension_text(ext)
+                out.push("  + comment: $text\n")
+            }
+        }
+        out.push("  + image #$i ${f.width}x${f.height}")
+        if f.left != 0 || f.top != 0 {
+            out.push(" at ${f.left},${f.top}")
+        }
+        if f.interlaced {
+            out.push(" interlaced")
+        }
+        if f.gce is .Some(gce) {
+            if gce.transparent_index is .Some(ti) {
+                out.push(" transparent $ti")
+            }
+        }
+        out.push("\n")
+
+        if f.local_color_table is .Some(lct) {
+            out.push("    local color table [${lct.len()}]\n")
+        }
+
+        if f.gce is .Some(gce) {
+            let has_disposal = gce.disposal != 0
+            let has_delay = gce.delay_cs > 0
+            if has_disposal || has_delay {
+                out.push("   ")
+                if has_disposal {
+                    out.push(" disposal ${disposal_name(gce.disposal)}")
+                }
+                if has_delay {
+                    out.push(" delay ${format_delay_sec(gce.delay_cs)}")
+                }
+                out.push("\n")
+            }
+        }
+    }
+
+    for ext in gif.trailing_extensions {
+        if ext.is_comment() {
+            let text = bgifsicle.gif.format_extension_text(ext)
+            out.push("  + comment: $text\n")
+        }
+    }
+
+    out
+}
+
+test "format_delay_sec formats centiseconds" {
+    assert format_delay_sec(0u16) == "0.00s"
+    assert format_delay_sec(5u16) == "0.05s"
+    assert format_delay_sec(10u16) == "0.10s"
+    assert format_delay_sec(125u16) == "1.25s"
+}

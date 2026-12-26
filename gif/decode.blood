@@ -1,0 +1,251 @@
+namespace bgifsicle.gif
+
+priv fn read_u8(mut r: std.bytes.Reader) -> u8 fails { GifError } {
+    let .Some(b) = r.u8() else { fail .UnexpectedEof }
+    b
+}
+
+priv fn read_u16_le(mut r: std.bytes.Reader) -> u16 fails { GifError } {
+    let .Some(v) = r.u16_le() else { fail .UnexpectedEof }
+    v
+}
+
+priv fn read_exact(mut r: std.bytes.Reader, n: u64) -> [u8] fails { GifError } {
+    let .Some(slice) = r.take(n) else { fail .UnexpectedEof }
+    slice
+}
+
+priv fn read_color_table(mut r: std.bytes.Reader, size_bits: u8) -> ColorTable fails { GifError } {
+    let count: u64 = 1u64 << (size_bits.to_u64() + 1)
+    let raw = read_exact(mut r, count * 3)?
+    let colors: Vec<Rgb> = Vec.with_capacity<Rgb>(count)
+    for i in 0..count {
+        let base = i * 3
+        colors.push(Rgb {
+            r: raw[base],
+            g: raw[base + 1],
+            b: raw[base + 2],
+        })
+    }
+    ColorTable { colors }
+}
+
+priv fn read_sub_blocks(mut r: std.bytes.Reader) -> Vec<Vec<u8>> fails { GifError } {
+    let blocks: Vec<Vec<u8>> = []
+    loop {
+        let size = read_u8(mut r)?.to_u64()
+        if size == 0 {
+            break blocks
+        }
+        let data = read_exact(mut r, size)?
+        let b = std.bytes.Bytes.with_capacity(size)
+        b.push_bytes(data)
+        blocks.push(b.into_vec())
+    }
+}
+
+priv fn is_netscape_loop_ext(blocks: [Vec<u8>]) -> Option<LoopCount> {
+    if blocks.len() < 2 {
+        return .None
+    }
+    let id = blocks[0].view_of()
+    if id.len() != 11 {
+        return .None
+    }
+    let is_netscape = id == b"NETSCAPE2.0" || id == b"ANIMEXTS1.0"
+    if !is_netscape {
+        return .None
+    }
+    let payload = blocks[1].view_of()
+    if payload.len() != 3 || payload[0] != 1u8 {
+        return .None
+    }
+    let lo = payload[1].to_u16()
+    let hi = payload[2].to_u16()
+    let count = lo | (hi << 8)
+    if count == 0 {
+        .Some(.Forever)
+    } else {
+        .Some(.Count(count))
+    }
+}
+
+/// Parses a GIF87a or GIF89a byte stream without re-encoding image data.
+pub fn decode_gif(data: [u8]) -> GifFile fails { GifError } {
+    let r = std.bytes.Reader.new(data)
+    let header = read_exact(mut r, 6)?
+    let version: GifVersion = if header == b"GIF87a" {
+        .V87a
+    } else if header == b"GIF89a" {
+        .V89a
+    } else {
+        fail .InvalidHeader
+    }
+
+    let width = read_u16_le(mut r)?
+    let height = read_u16_le(mut r)?
+    let packed = read_u8(mut r)?
+    let gct_flag = (packed & 0x80u8) != 0
+    let color_resolution = (packed >> 4) & 0x07u8
+    let sorted = (packed & 0x08u8) != 0
+    let gct_size_bits = packed & 0x07u8
+    let bg_color_index = read_u8(mut r)?
+    let pixel_aspect_ratio = read_u8(mut r)?
+
+    let global_color_table: Option<ColorTable> = if gct_flag {
+        .Some(read_color_table(mut r, gct_size_bits)?)
+    } else {
+        .None
+    }
+
+    let screen = ScreenDescriptor {
+        width,
+        height,
+        color_resolution,
+        sorted,
+        bg_color_index,
+        pixel_aspect_ratio,
+        global_color_table,
+    }
+
+    let loop_count: LoopCount = .None
+    let frames: Vec<Frame> = []
+    let pending_gce: Option<GraphicControlExt> = .None
+    let pending_exts: Vec<ExtensionBlock> = []
+
+    loop {
+        if r.remaining() == 0 {
+            // Tolerate missing trailer? Per spec fail loudly if stream ends mid-file.
+            fail .UnexpectedEof
+        }
+        let introducer = read_u8(mut r)?
+        if introducer == 0x3Bu8 {
+            break
+        } else if introducer == 0x21u8 {
+            let label = read_u8(mut r)?
+            let blocks = read_sub_blocks(mut r)?
+            if label == 0xF9u8 {
+                let raw = flatten_sub_blocks(blocks)
+                if raw.len() >= 4 {
+                    let gce_packed = raw[0]
+                    let disposal = (gce_packed >> 2) & 0x07u8
+                    let user_input = (gce_packed & 0x02u8) != 0
+                    let trans_flag = (gce_packed & 0x01u8) != 0
+                    let delay_cs = raw[1].to_u16() | (raw[2].to_u16() << 8)
+                    let transparent_index: Option<u8> = if trans_flag {
+                        .Some(raw[3])
+                    } else {
+                        .None
+                    }
+                    pending_gce = .Some(GraphicControlExt {
+                        disposal,
+                        user_input,
+                        transparent_index,
+                        delay_cs,
+                    })
+                } else {
+                    fail .InvalidFormat { msg: "truncated Graphic Control Extension" }
+                }
+            } else if label == 0xFFu8 {
+                if is_netscape_loop_ext(blocks) is .Some(lc) {
+                    loop_count = lc
+                } else {
+                    pending_exts.push(ExtensionBlock { label, sub_blocks: blocks })
+                }
+            } else {
+                pending_exts.push(ExtensionBlock { label, sub_blocks: blocks })
+            }
+        } else if introducer == 0x2Cu8 {
+            let left = read_u16_le(mut r)?
+            let top = read_u16_le(mut r)?
+            let fw = read_u16_le(mut r)?
+            let fh = read_u16_le(mut r)?
+            let img_packed = read_u8(mut r)?
+            let lct_flag = (img_packed & 0x80u8) != 0
+            let interlaced = (img_packed & 0x40u8) != 0
+            let lct_sorted = (img_packed & 0x20u8) != 0
+            let lct_size_bits = img_packed & 0x07u8
+
+            let local_color_table: Option<ColorTable> = if lct_flag {
+                .Some(read_color_table(mut r, lct_size_bits)?)
+            } else {
+                .None
+            }
+
+            let lzw_min_code_size = read_u8(mut r)?
+            let sub_blocks = read_sub_blocks(mut r)?
+
+            let exts = pending_exts
+            pending_exts = []
+            let gce = pending_gce
+            pending_gce = .None
+
+            frames.push(Frame {
+                left,
+                top,
+                width: fw,
+                height: fh,
+                interlaced,
+                sorted: lct_sorted,
+                local_color_table,
+                gce,
+                leading_extensions: exts,
+                image_data: ImageData { lzw_min_code_size, sub_blocks },
+            })
+        } else {
+            fail .InvalidBlock { label: introducer }
+        }
+    }
+
+    GifFile {
+        version,
+        screen,
+        loop_count,
+        frames,
+        trailing_extensions: pending_exts,
+    }
+}
+
+/// Converts GIF 4-pass interlaced rows into linear top-to-bottom row order.
+pub fn deinterlace(width: u64, height: u64, src: [u8]) -> Vec<u8> {
+    let total = width * height
+    let out: Vec<u8> = Vec.filled<u8>(total, 0u8)
+    if width == 0 || height == 0 || src.len() < total {
+        return out
+    }
+    let starts: [u64; 4] = [0, 4, 2, 1]
+    let steps: [u64; 4] = [8, 8, 4, 2]
+    let src_row: u64 = 0
+    for p in 0..4u64 {
+        let row: u64 = starts[p]
+        let step: u64 = steps[p]
+        while row < height {
+            let s_off = src_row * width
+            let d_off = row * width
+            for x in 0..width {
+                out[d_off + x] = src[s_off + x]
+            }
+            src_row = src_row + 1
+            row = row + step
+        }
+    }
+    out
+}
+
+test "deinterlace restores row order" {
+    // 2x5 image: interlaced rows arrive in order 0, 4, 2, 1, 3
+    let src: Vec<u8> = [
+        0u8, 0u8, // row 0
+        4u8, 4u8, // row 4
+        2u8, 2u8, // row 2
+        1u8, 1u8, // row 1
+        3u8, 3u8, // row 3
+    ]
+    let out = deinterlace(2, 5, src)
+    assert out == [0u8, 0u8, 1u8, 1u8, 2u8, 2u8, 3u8, 3u8, 4u8, 4u8]
+}
+
+test "decode_gif rejects invalid header" {
+    let r = try decode_gif(b"PNG1234567890")
+    assert r.is_err()
+}
