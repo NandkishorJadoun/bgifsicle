@@ -111,22 +111,22 @@ On `--info`, `bgifsicle` skips compressed image payloads via `decode_gif_info` w
 
 ### Optimization & unoptimization vs `gifsicle 1.96`
 
-Paired (interleaved) benchmarks on a generated 160×120, 18-frame, 8-color animated GIF (4,678 B, moving rectangle + 3 duplicate frames), 9 runs each after warmup, median (min):
+Paired (interleaved) benchmarks on a generated 320×240, 28-frame, 256-color animated GIF (152,083 B, gradient band + moving box + 3 duplicate frames), 9 runs each after warmup, median (`bgifsicle` built with `--release --opt 3`):
 
-| Workload | `bgifsicle` (`--release`) | Output | `gifsicle 1.96` | Output | Speedup (`gs / bg`) |
+| Workload | `bgifsicle` | Output | `gifsicle 1.96` | Output | Speedup (`gs / bg`) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `passthrough` | 0.57 (0.52) ms | 4,678 B | 2.38 (2.34) ms | 4,648 B | **4.19×** |
-| `-U` | 4.05 (3.86) ms | 4,678 B | 2.45 (2.27) ms | 4,648 B | 0.61× |
-| `-O1` | 2.54 (2.47) ms | 1,628 B | 1.99 (1.89) ms | 1,678 B | 0.78× |
-| `-O2` | 3.05 (2.90) ms | 1,628 B | 2.18 (2.07) ms | 1,609 B | 0.71× |
-| `-O3` | 3.45 (3.34) ms | 1,628 B | 2.20 (2.13) ms | 1,609 B | 0.64× |
+| `passthrough` | 1.30 ms | 152,083 B | 11.02 ms | 152,083 B | **8.44×** |
+| `-U` | 18.81 ms | 152,083 B | 11.39 ms | 152,083 B | 0.61× |
+| `-O1` | 12.59 ms | 10,910 B | 10.49 ms | 9,995 B | 0.83× |
+| `-O2` | 13.10 ms | 10,910 B | 10.68 ms | 9,926 B | 0.82× |
+| `-O3` | 14.47 ms | 9,906 B | 10.51 ms | 9,926 B | 0.73× |
 
 ### Binary size
 
 | Binary | Size |
 | --- | ---: |
 | `/usr/bin/gifsicle` 1.96 | 215,648 B |
-| `bgifsicle` (`--release`) | 510,280 B (2.37×) |
+| `bgifsicle` (`--release --opt 3`) | 514,376 B (2.39×) |
 
 ## Repository layout
 

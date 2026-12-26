@@ -1,8 +1,56 @@
 namespace bgifsicle.gif
 
-/// Decodes GIF LZW compressed image data (LSB-first bit stream).
-/// `min_code_size` is normally in 2..=8.
-pub fn lzw_decode(min_code_size: u8, compressed: [u8], expected_pixels: u64) -> Vec<u8> fails { GifError } {
+/// Reusable scratch buffers for `lzw_decode_reuse` to avoid per-frame allocations.
+pub struct LzwDecodeScratch {
+    pub prefix: Vec<i32>
+    pub suffix: Vec<u8>
+    pub stack: Vec<u8>
+}
+
+pub fn LzwDecodeScratch.new() -> LzwDecodeScratch {
+    LzwDecodeScratch {
+        prefix: Vec.filled<i32>(4096u64, -1i32),
+        suffix: Vec.filled<u8>(4096u64, 0u8),
+        stack: Vec.with_capacity<u8>(4096u64),
+    }
+}
+
+/// Reusable scratch buffers for `lzw_encode_reuse` with generation-stamped O(1) clears.
+pub struct LzwEncodeScratch {
+    pub keys: Vec<u32>
+    pub vals: Vec<u16>
+    pub gen: u32
+}
+
+pub fn LzwEncodeScratch.new() -> LzwEncodeScratch {
+    LzwEncodeScratch {
+        keys: Vec.filled<u32>(8192u64, 0u32),
+        vals: Vec.filled<u16>(8192u64, 0u16),
+        gen: 0u32,
+    }
+}
+
+@overflow(wrap)
+priv fn next_encode_gen(mut scratch: LzwEncodeScratch) -> u32 {
+    if scratch.gen >= 4095u32 {
+        for i in 0..8192u64 {
+            scratch.keys[i] = 0u32
+        }
+        scratch.gen = 1u32
+    } else {
+        scratch.gen = scratch.gen + 1u32
+    }
+    scratch.gen << 20
+}
+
+/// Decodes GIF LZW compressed image data (LSB-first bit stream) reusing scratch buffers.
+@overflow(wrap)
+pub fn lzw_decode_reuse(
+    min_code_size: u8,
+    compressed: [u8],
+    expected_pixels: u64,
+    mut scratch: LzwDecodeScratch,
+) -> Vec<u8> fails { GifError } {
     if min_code_size < 2 || min_code_size > 8 {
         fail .InvalidLzwCodeSize { size: min_code_size }
     }
@@ -10,14 +58,11 @@ pub fn lzw_decode(min_code_size: u8, compressed: [u8], expected_pixels: u64) -> 
     let end_code: u64 = clear_code + 1
     let max_table: u64 = 4096
 
-    let prefix: Vec<i32> = Vec.filled<i32>(max_table, -1i32)
-    let suffix: Vec<u8> = Vec.filled<u8>(max_table, 0u8)
     for i in 0..clear_code {
-        prefix[i] = -1i32
-        suffix[i] = i.to_u8()
+        scratch.prefix[i] = -1i32
+        scratch.suffix[i] = i.to_u8()
     }
 
-    let stack: Vec<u8> = Vec.with_capacity<u8>(max_table)
     let out = std.bytes.Bytes.with_capacity(if expected_pixels > 0 { expected_pixels } else { 256 })
 
     // Bit reader state
@@ -29,15 +74,14 @@ pub fn lzw_decode(min_code_size: u8, compressed: [u8], expected_pixels: u64) -> 
     let next_code: u64 = end_code + 1
     let prev_code: i64 = -1i64
     let first_byte: u8 = 0u8
+    let comp_len = compressed.len()
 
     loop {
         if expected_pixels > 0 && out.len() >= expected_pixels {
             break
         }
-        // Read `code_size` bits LSB-first
         while bit_count < code_size {
-            if byte_pos >= compressed.len() {
-                // Allow missing EOI if we got what we expected
+            if byte_pos >= comp_len {
                 if out.len() > 0 && (expected_pixels == 0 || out.len() >= expected_pixels) {
                     return out.into_vec()
                 }
@@ -66,7 +110,7 @@ pub fn lzw_decode(min_code_size: u8, compressed: [u8], expected_pixels: u64) -> 
             if code >= clear_code {
                 fail .InvalidLzwData
             }
-            let b = suffix[code]
+            let b = scratch.suffix[code]
             out.push_byte(b)
             prev_code = code.to_i64()
             first_byte = b
@@ -78,12 +122,12 @@ pub fn lzw_decode(min_code_size: u8, compressed: [u8], expected_pixels: u64) -> 
             fail .InvalidLzwData
         }
 
-        stack.clear()
+        scratch.stack.clear()
         let cur: u64 = if in_table {
             code
         } else {
             // KwKwK special case
-            stack.push(first_byte)
+            scratch.stack.push(first_byte)
             prev_code.to_u64()
         }
 
@@ -91,29 +135,30 @@ pub fn lzw_decode(min_code_size: u8, compressed: [u8], expected_pixels: u64) -> 
             if c >= max_table {
                 fail .InvalidLzwData
             }
-            stack.push(suffix[c])
-            let p = prefix[c]
+            let sb = scratch.suffix[c]
+            scratch.stack.push(sb)
+            let p = scratch.prefix[c]
             if p < 0 {
-                first_byte = suffix[c]
+                first_byte = sb
                 break
             }
             continue(p.to_u64())
         }
 
         // Emit stack in reverse order
-        loop (si: u64 = stack.len()) {
+        loop (si: u64 = scratch.stack.len()) {
             if si == 0 {
                 break
             }
             let idx = si - 1
-            out.push_byte(stack[idx])
+            out.push_byte(scratch.stack[idx])
             continue(idx)
         }
 
         // Add new dictionary entry if table is not full
         if next_code < max_table {
-            prefix[next_code] = prev_code.to_i32()
-            suffix[next_code] = first_byte
+            scratch.prefix[next_code] = prev_code.to_i32()
+            scratch.suffix[next_code] = first_byte
             next_code = next_code + 1
             if next_code == (1u64 << code_size) && code_size < 12 {
                 code_size = code_size + 1
@@ -125,19 +170,30 @@ pub fn lzw_decode(min_code_size: u8, compressed: [u8], expected_pixels: u64) -> 
     out.into_vec()
 }
 
-/// Encodes pixel indices into GIF LZW compressed bytes (LSB-first bit stream).
-pub fn lzw_encode(min_code_size: u8, pixels: [u8]) -> Vec<u8> fails { GifError } {
+/// Decodes GIF LZW compressed image data (LSB-first bit stream).
+/// `min_code_size` is normally in 2..=8.
+pub fn lzw_decode(min_code_size: u8, compressed: [u8], expected_pixels: u64) -> Vec<u8> fails { GifError } {
+    let scratch = LzwDecodeScratch.new()
+    lzw_decode_reuse(min_code_size, compressed, expected_pixels, mut scratch)?
+}
+
+/// Encodes pixel indices into GIF LZW compressed bytes reusing a generation-stamped
+/// power-of-2 hash table (8192 slots, O(1) clear).
+@overflow(wrap)
+pub fn lzw_encode_reuse(
+    min_code_size: u8,
+    pixels: [u8],
+    mut scratch: LzwEncodeScratch,
+) -> Vec<u8> fails { GifError } {
     if min_code_size < 2 || min_code_size > 8 {
         fail .InvalidLzwCodeSize { size: min_code_size }
     }
     let clear_code: u64 = 1u64 << min_code_size.to_u64()
     let end_code: u64 = clear_code + 1
     let max_table: u64 = 4096
-    let hash_size: u64 = 5003 // prime > 4096
+    let hash_mask: u64 = 8191u64
 
-    let keys: Vec<i32> = Vec.filled<i32>(hash_size, -1i32)
-    let vals: Vec<u16> = Vec.filled<u16>(hash_size, 0u16)
-
+    let gen_tag: u32 = next_encode_gen(mut scratch)
     let out = std.bytes.Bytes.with_capacity(if pixels.len() > 16 { pixels.len() } else { 16 })
     let bit_buf: u64 = 0
     let bit_count: u64 = 0
@@ -169,21 +225,21 @@ pub fn lzw_encode(min_code_size: u8, pixels: [u8]) -> Vec<u8> fails { GifError }
     }
 
     let ent: u64 = pixels[0].to_u64()
-    for i in 1..pixels.len() {
+    let plen = pixels.len()
+    for i in 1..plen {
         let k: u64 = pixels[i].to_u64()
-        let key: i32 = ((ent << 8) | k).to_i32()
-        let slot: u64 = (ent * 257 + k * 31) % hash_size
+        let key: u32 = gen_tag | ((ent << 8) | k).to_u32()
+        let slot: u64 = ((ent * 257u64) ^ (k * 40503u64)) & hash_mask
 
         let probe: (i64, u64) = loop (s: u64 = slot) {
-            let existing = keys[s]
-            if existing == -1i32 {
+            let existing = scratch.keys[s]
+            if existing == key {
+                break (scratch.vals[s].to_i64(), s)
+            }
+            if (existing & 0xFFF00000u32) != gen_tag {
                 break (-1i64, s)
             }
-            if existing == key {
-                break (vals[s].to_i64(), s)
-            }
-            let next_s = if s + 1 >= hash_size { 0 } else { s + 1 }
-            continue(next_s)
+            continue((s + 1u64) & hash_mask)
         }
         let (found, empty_slot) = probe
 
@@ -200,14 +256,14 @@ pub fn lzw_encode(min_code_size: u8, pixels: [u8]) -> Vec<u8> fails { GifError }
             }
 
             if next_code < max_table {
-                keys[empty_slot] = key
-                vals[empty_slot] = next_code.to_u16()
+                scratch.keys[empty_slot] = key
+                scratch.vals[empty_slot] = next_code.to_u16()
                 next_code = next_code + 1
                 if next_code > (1u64 << code_size) && code_size < 12 {
                     code_size = code_size + 1
                 }
             } else {
-                // Table full: emit clear code and reset
+                // Table full: emit clear code and bump generation in O(1)
                 bit_buf = bit_buf | (clear_code << bit_count)
                 bit_count = bit_count + code_size
                 while bit_count >= 8 {
@@ -215,9 +271,7 @@ pub fn lzw_encode(min_code_size: u8, pixels: [u8]) -> Vec<u8> fails { GifError }
                     bit_buf = bit_buf >> 8
                     bit_count = bit_count - 8
                 }
-                for hi in 0..hash_size {
-                    keys[hi] = -1i32
-                }
+                gen_tag = next_encode_gen(mut scratch)
                 code_size = min_code_size.to_u64() + 1
                 next_code = end_code + 1
             }
@@ -249,6 +303,12 @@ pub fn lzw_encode(min_code_size: u8, pixels: [u8]) -> Vec<u8> fails { GifError }
     }
 
     out.into_vec()
+}
+
+/// Encodes pixel indices into GIF LZW compressed bytes (LSB-first bit stream).
+pub fn lzw_encode(min_code_size: u8, pixels: [u8]) -> Vec<u8> fails { GifError } {
+    let scratch = LzwEncodeScratch.new()
+    lzw_encode_reuse(min_code_size, pixels, mut scratch)?
 }
 
 test "lzw round-trip solid and patterned pixels" {
