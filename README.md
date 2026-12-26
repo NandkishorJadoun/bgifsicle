@@ -46,7 +46,8 @@ Requires [Blood](https://github.com/anomalyco/blood) `0.0.23` or newer and Clang
 export PATH="$HOME/.blood/bin:$PATH"
 
 blood check           # typecheck and verify
-blood test            # run the unit test suite (13 tests)
+blood test            # run the unit test suite (14 tests)
+blood lint --dead --entry bgifsicle.main # lint and dead-code check
 blood build           # build the bgifsicle binary
 blood build --release # build an optimized release binary
 ```
@@ -59,17 +60,33 @@ To run differential checks against `gifsicle 1.96`, drop one or more real `.gif`
 
 ## Performance vs `gifsicle 1.96`
 
-Measured on a real animated GIF (`Rotating_earth_(large).gif`, 979 KiB, 44 frames, 400×400), 5 warmups and 30 timed runs, median (min):
+Paired (interleaved) benchmarks comparing `bgifsicle` (`--release`) against `/usr/bin/gifsicle 1.96` on generated GIF fixtures, median (min):
 
 | Workload | `bgifsicle` (`--release`) | `gifsicle 1.96` | Ratio (`bg / gs`) |
 | --- | ---: | ---: | ---: |
-| `--info` | 1.38 ms (1.06 ms) | 1.28 ms (0.80 ms) | **1.07×** |
-| `passthrough` | 2.90 ms (2.01 ms) | 56.89 ms (51.77 ms) | **0.05×** (~20× faster) |
-| `--delay 12` | 2.57 ms (2.02 ms) | 72.16 ms (51.36 ms) | **0.04×** (~28× faster) |
-| `select #0-20` | 1.92 ms (1.28 ms) | 27.12 ms (24.45 ms) | **0.07×** (~14× faster) |
-| `merge 2x` | 4.30 ms (3.48 ms) | 102.62 ms (100.62 ms) | **0.04×** (~24× faster) |
+| `small --info` (112 B, 1 frame) | 0.40 ms (0.33 ms) | 0.49 ms (0.42 ms) | **0.82×** (~1.2× faster) |
+| `lct --info` (831 KiB, 30 frames) | 0.73 ms (0.66 ms) | 0.86 ms (0.78 ms) | **0.84×** (~1.2× faster) |
+| `med --info` (5.5 MiB, 44 frames) | 2.40 ms (2.16 ms) | 2.77 ms (2.53 ms) | **0.87×** (~1.2× faster) |
+| `large --info` (17.4 MiB, 60 frames) | 7.20 ms (6.57 ms) | 8.00 ms (7.46 ms) | **0.90×** (~1.1× faster) |
+| `lct passthrough` | 2.41 ms (2.16 ms) | 32.50 ms (32.19 ms) | **0.07×** (~13.5× faster) |
+| `lct --delay 12` | 2.84 ms (2.30 ms) | 32.94 ms (32.37 ms) | **0.09×** (~11.6× faster) |
+| `med passthrough` | 9.73 ms (7.47 ms) | 164.24 ms (159.59 ms) | **0.06×** (~16.9× faster) |
+| `med --delay 12` | 9.43 ms (8.33 ms) | 160.13 ms (158.20 ms) | **0.06×** (~17.0× faster) |
+| `med select #0-20` | 6.64 ms (6.35 ms) | 79.68 ms (77.75 ms) | **0.08×** (~12.0× faster) |
+| `med merge 2x` | 16.62 ms (15.43 ms) | 320.80 ms (316.07 ms) | **0.05×** (~19.3× faster) |
+| `large passthrough` | 29.32 ms (23.76 ms) | 423.97 ms (422.18 ms) | **0.07×** (~14.5× faster) |
+| `large --delay 12` | 26.75 ms (23.71 ms) | 424.71 ms (418.36 ms) | **0.06×** (~15.9× faster) |
+| `large select #0-20` | 15.59 ms (14.71 ms) | 154.20 ms (152.61 ms) | **0.10×** (~9.9× faster) |
 
-On `--info` (header/block scan), both are tied at ~1.3 ms. On write operations, `bgifsicle` is faster because it passes raw LZW sub-blocks through untouched, whereas `gifsicle` decodes and re-encodes LZW.
+On `--info`, `bgifsicle` skips compressed image payloads via `decode_gif_info` without allocating sub-block buffers (33 allocations vs 23.3K before on the 5.5 MiB fixture). On write operations, `bgifsicle` stores raw wire sub-blocks contiguously and pre-sizes the output writer, passing LZW data through untouched while `gifsicle` decodes and re-encodes LZW. Output sizes match `gifsicle 1.96` within <0.09%.
+
+### Binary size
+
+| Binary | Size | `.text` |
+| --- | ---: | ---: |
+| `/usr/bin/gifsicle` 1.96 | 215,648 B | 202,061 B |
+| `bgifsicle` (`--release`) | 391,496 B | 379,925 B |
+| `bgifsicle` (`--release --opt z`) | 223,560 B | 209,184 B |
 
 ## Repository layout
 
@@ -79,7 +96,7 @@ On `--info` (header/block scan), both are tied at ~1.3 ms. On write operations, 
 | `main.blood` | CLI entrypoint wiring stdin/stdout/file I/O |
 | `gif/types.blood` | Core GIF structs, enums, errors, and sub-block helpers |
 | `gif/lzw.blood` | Pure-Blood LSB-first LZW decoder and encoder |
-| `gif/decode.blood` | GIF87a/GIF89a block parser and `deinterlace` helper |
+| `gif/decode.blood` | GIF87a/GIF89a block parser (`decode_gif`, `decode_gif_info`) and `deinterlace` helper |
 | `gif/encode.blood` | GIF87a/GIF89a writer with raw LZW passthrough |
 | `cli/args.blood` | `gifsicle`-compatible flag and `#spec` parser |
 | `cli/ops.blood` | Frame selection, merging (GCT→LCT promotion), delay, loop, and comments |
