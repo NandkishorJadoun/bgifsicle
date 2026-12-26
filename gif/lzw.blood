@@ -305,6 +305,174 @@ pub fn lzw_encode_reuse(
     out.into_vec()
 }
 
+/// Encodes pixel indices directly into contiguous GIF wire sub-blocks
+/// (`[len][up to 255 bytes]... 0x00`) reusing `scratch` with zero intermediate copy.
+@overflow(wrap)
+pub fn lzw_encode_sub_blocks_reuse(
+    min_code_size: u8,
+    pixels: [u8],
+    mut scratch: LzwEncodeScratch,
+) -> Vec<u8> fails { GifError } {
+    if min_code_size < 2 || min_code_size > 8 {
+        fail .InvalidLzwCodeSize { size: min_code_size }
+    }
+    let clear_code: u64 = 1u64 << min_code_size.to_u64()
+    let end_code: u64 = clear_code + 1
+    let max_table: u64 = 4096
+    let hash_mask: u64 = 8191u64
+
+    let gen_tag: u32 = next_encode_gen(mut scratch)
+    let plen = pixels.len()
+    let est = if plen > 16 { plen + (plen / 255) + 8 } else { 24 }
+    let out = std.bytes.Bytes.with_capacity(est)
+    let chunk: Vec<u8> = Vec.filled<u8>(255u64, 0u8)
+    let chunk_len: u64 = 0u64
+
+    let bit_buf: u64 = 0
+    let bit_count: u64 = 0
+    let code_size: u64 = min_code_size.to_u64() + 1
+    let next_code: u64 = end_code + 1
+
+    // Emit clear code first
+    bit_buf = bit_buf | (clear_code << bit_count)
+    bit_count = bit_count + code_size
+    while bit_count >= 8 {
+        chunk[chunk_len] = (bit_buf & 0xFFu64).to_u8()
+        chunk_len = chunk_len + 1
+        if chunk_len == 255 {
+            out.push_byte(255u8)
+            out.push_bytes(chunk.view_of())
+            chunk_len = 0
+        }
+        bit_buf = bit_buf >> 8
+        bit_count = bit_count - 8
+    }
+
+    if plen == 0 {
+        bit_buf = bit_buf | (end_code << bit_count)
+        bit_count = bit_count + code_size
+        while bit_count > 0 {
+            chunk[chunk_len] = (bit_buf & 0xFFu64).to_u8()
+            chunk_len = chunk_len + 1
+            if chunk_len == 255 {
+                out.push_byte(255u8)
+                out.push_bytes(chunk.view_of())
+                chunk_len = 0
+            }
+            bit_buf = bit_buf >> 8
+            bit_count = if bit_count >= 8 { bit_count - 8 } else { 0 }
+        }
+        if chunk_len > 0 {
+            out.push_byte(chunk_len.to_u8())
+            out.push_bytes(chunk.view_of()[0..chunk_len])
+        }
+        out.push_byte(0u8)
+        return out.into_vec()
+    }
+
+    let ent: u64 = pixels[0].to_u64()
+    for i in 1..plen {
+        let k: u64 = pixels[i].to_u64()
+        let key: u32 = gen_tag | ((ent << 8) | k).to_u32()
+        let slot: u64 = ((ent * 257u64) ^ (k * 40503u64)) & hash_mask
+
+        let probe: (i64, u64) = loop (s: u64 = slot) {
+            let existing = scratch.keys[s]
+            if existing == key {
+                break (scratch.vals[s].to_i64(), s)
+            }
+            if (existing & 0xFFF00000u32) != gen_tag {
+                break (-1i64, s)
+            }
+            continue((s + 1u64) & hash_mask)
+        }
+        let (found, empty_slot) = probe
+
+        if found >= 0 {
+            ent = found.to_u64()
+        } else {
+            bit_buf = bit_buf | (ent << bit_count)
+            bit_count = bit_count + code_size
+            while bit_count >= 8 {
+                chunk[chunk_len] = (bit_buf & 0xFFu64).to_u8()
+                chunk_len = chunk_len + 1
+                if chunk_len == 255 {
+                    out.push_byte(255u8)
+                    out.push_bytes(chunk.view_of())
+                    chunk_len = 0
+                }
+                bit_buf = bit_buf >> 8
+                bit_count = bit_count - 8
+            }
+
+            if next_code < max_table {
+                scratch.keys[empty_slot] = key
+                scratch.vals[empty_slot] = next_code.to_u16()
+                next_code = next_code + 1
+                if next_code > (1u64 << code_size) && code_size < 12 {
+                    code_size = code_size + 1
+                }
+            } else {
+                bit_buf = bit_buf | (clear_code << bit_count)
+                bit_count = bit_count + code_size
+                while bit_count >= 8 {
+                    chunk[chunk_len] = (bit_buf & 0xFFu64).to_u8()
+                    chunk_len = chunk_len + 1
+                    if chunk_len == 255 {
+                        out.push_byte(255u8)
+                        out.push_bytes(chunk.view_of())
+                        chunk_len = 0
+                    }
+                    bit_buf = bit_buf >> 8
+                    bit_count = bit_count - 8
+                }
+                gen_tag = next_encode_gen(mut scratch)
+                code_size = min_code_size.to_u64() + 1
+                next_code = end_code + 1
+            }
+
+            ent = k
+        }
+    }
+
+    // Emit final `ent`
+    bit_buf = bit_buf | (ent << bit_count)
+    bit_count = bit_count + code_size
+    while bit_count >= 8 {
+        chunk[chunk_len] = (bit_buf & 0xFFu64).to_u8()
+        chunk_len = chunk_len + 1
+        if chunk_len == 255 {
+            out.push_byte(255u8)
+            out.push_bytes(chunk.view_of())
+            chunk_len = 0
+        }
+        bit_buf = bit_buf >> 8
+        bit_count = bit_count - 8
+    }
+
+    // Emit EOI code
+    bit_buf = bit_buf | (end_code << bit_count)
+    bit_count = bit_count + code_size
+    while bit_count > 0 {
+        chunk[chunk_len] = (bit_buf & 0xFFu64).to_u8()
+        chunk_len = chunk_len + 1
+        if chunk_len == 255 {
+            out.push_byte(255u8)
+            out.push_bytes(chunk.view_of())
+            chunk_len = 0
+        }
+        bit_buf = bit_buf >> 8
+        bit_count = if bit_count >= 8 { bit_count - 8 } else { 0 }
+    }
+
+    if chunk_len > 0 {
+        out.push_byte(chunk_len.to_u8())
+        out.push_bytes(chunk.view_of()[0..chunk_len])
+    }
+    out.push_byte(0u8)
+    out.into_vec()
+}
+
 /// Encodes pixel indices into GIF LZW compressed bytes (LSB-first bit stream).
 pub fn lzw_encode(min_code_size: u8, pixels: [u8]) -> Vec<u8> fails { GifError } {
     let scratch = LzwEncodeScratch.new()

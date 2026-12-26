@@ -111,22 +111,34 @@ On `--info`, `bgifsicle` skips compressed image payloads via `decode_gif_info` w
 
 ### Optimization & unoptimization vs `gifsicle 1.96`
 
-Paired (interleaved) benchmarks on a generated 320×240, 28-frame, 256-color animated GIF (152,083 B, gradient band + moving box + 3 duplicate frames), 9 runs each after warmup, median (`bgifsicle` built with `--release --opt 3`):
+Paired (interleaved) benchmarks (`BLOOD_CPU=native blood build --release --opt 3`), 9 runs each after warmup, median:
+
+**`med256`** — 320×240, 28 frames, 256 colors (152,083 B, gradient band + moving box + 3 duplicate frames):
 
 | Workload | `bgifsicle` | Output | `gifsicle 1.96` | Output | Speedup (`gs / bg`) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `passthrough` | 1.30 ms | 152,083 B | 11.02 ms | 152,083 B | **8.44×** |
-| `-U` | 18.81 ms | 152,083 B | 11.39 ms | 152,083 B | 0.61× |
-| `-O1` | 12.59 ms | 10,910 B | 10.49 ms | 9,995 B | 0.83× |
-| `-O2` | 13.10 ms | 10,910 B | 10.68 ms | 9,926 B | 0.82× |
-| `-O3` | 14.47 ms | 9,906 B | 10.51 ms | 9,926 B | 0.73× |
+| `passthrough` | **1.38 ms** | 152,083 B | 12.14 ms | 152,083 B | **8.79×** |
+| `-U` | 15.91 ms | 152,083 B | 11.33 ms | 152,083 B | 0.71× |
+| `-O1` | **9.67 ms** | 10,910 B | 10.73 ms | 9,995 B | **1.11×** |
+| `-O2` | **10.37 ms** | 10,910 B | 11.62 ms | 9,926 B | **1.12×** |
+| `-O3` | **10.95 ms** | **9,906 B** | 10.96 ms | 9,926 B | **1.00×** |
+
+**`screencast`** — 400×300, 30 frames (61,549 B, static toolbar/sidebar + cursor + progress bar + moving toast):
+
+| Workload | `bgifsicle` | Output | `gifsicle 1.96` | Output | Speedup (`gs / bg`) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `passthrough` | **1.23 ms** | 61,549 B | 23.43 ms | 57,454 B | **18.98×** |
+| `-U` | 24.78 ms | 61,549 B | 23.41 ms | 57,454 B | 0.94× |
+| `-O1` | 19.53 ms | 15,659 B | 16.31 ms | 12,879 B | 0.83× |
+| `-O2` | 22.51 ms | 13,519 B | 20.84 ms | 11,452 B | 0.93× |
+| `-O3` | 26.36 ms | 12,062 B | 22.89 ms | 10,943 B | 0.87× |
 
 ### Binary size
 
 | Binary | Size |
 | --- | ---: |
 | `/usr/bin/gifsicle` 1.96 | 215,648 B |
-| `bgifsicle` (`--release --opt 3`) | 514,376 B (2.39×) |
+| `bgifsicle` (`BLOOD_CPU=native --release --opt 3`) | 457,032 B (2.12×) |
 
 ## Repository layout
 
