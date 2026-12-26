@@ -19,27 +19,31 @@ priv fn disposal_name(d: u8) -> str {
 
 priv fn format_comment_escaped(ext: bgifsicle.gif.ExtensionBlock) -> str {
     let raw = ext.payload()
-    let out = ""
+    let out = std.bytes.Bytes.with_capacity(raw.len())
     for b in raw {
         if b == 0x5Cu8 { // '\\'
-            out.push("\\\\")
-        } else if b == 0x0Au8 { // '\n'
-            out.push("\\n")
-        } else if b == 0x0Du8 { // '\r'
-            out.push("\\r")
+            out.push_bytes(b"\\\\")
+        } else if b == 0x07u8 { // '\a'
+            out.push_bytes(b"\\a")
+        } else if b == 0x08u8 { // '\b'
+            out.push_bytes(b"\\b")
         } else if b == 0x09u8 { // '\t'
-            out.push("\\t")
+            out.push_bytes(b"\\t")
+        } else if b == 0x0Au8 { // '\n'
+            out.push_bytes(b"\\n")
+        } else if b == 0x0Bu8 { // '\v'
+            out.push_bytes(b"\\v")
+        } else if b == 0x0Cu8 { // '\f'
+            out.push_bytes(b"\\f")
+        } else if b == 0x0Du8 { // '\r'
+            out.push_bytes(b"\\r")
         } else if b < 0x20u8 || b >= 0x7Fu8 {
-            let d2 = (b >> 6) & 0x03u8
-            let d1 = (b >> 3) & 0x07u8
-            let d0 = b & 0x07u8
-            out.push("\\$d2$d1$d0")
+            out.push_bytes([0x5Cu8, 0x30u8 + ((b >> 6) & 0x03u8), 0x30u8 + ((b >> 3) & 0x07u8), 0x30u8 + (b & 0x07u8)])
         } else {
-            let buf: Vec<u8> = [b]
-            out.push(std.text.from_utf8_lossy(buf))
+            out.push_bytes([b])
         }
     }
-    out
+    std.text.from_utf8_lossy(out.into_vec())
 }
 
 /// Formats GIF metadata in the style of `gifsicle 1.96 --info`, honoring selected frame indices.
@@ -140,6 +144,6 @@ test "format_delay_sec formats centiseconds" {
 }
 
 test "format_comment_escaped matches gifsicle 1.96" {
-    let ext = bgifsicle.gif.make_comment_extension("a\nb\tc\\d\r\x01")
-    assert format_comment_escaped(ext) == "a\\nb\\tc\\\\d\\r\\001"
+    let ext = bgifsicle.gif.make_comment_extension("a\nb\tc\\d\r\x01\x07\x08\x0b\x0c")
+    assert format_comment_escaped(ext) == "a\\nb\\tc\\\\d\\r\\001\\a\\b\\v\\f"
 }

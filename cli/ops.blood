@@ -101,21 +101,18 @@ priv fn clone_frame(f: bgifsicle.gif.Frame) -> bgifsicle.gif.Frame {
 }
 
 priv fn is_name_extension(ext: bgifsicle.gif.ExtensionBlock) -> bool {
-    if ext.label != 0xFFu8 || ext.sub_blocks.is_empty() {
-        return false
-    }
-    let id = ext.sub_blocks[0].view_of()
-    id.len() >= 8 && id[0..8] == b"GIFSICLE"
+    // gifsicle 1.96 encodes frame names with extension label 0xCE
+    ext.label == 0xCEu8
 }
 
 priv fn should_keep_extension(ext: bgifsicle.gif.ExtensionBlock, opts: Options) -> bool {
     if opts.clear_comments && ext.is_comment() {
         return false
     }
-    if opts.clear_extensions && !ext.is_comment() {
+    if opts.clear_names && is_name_extension(ext) {
         return false
     }
-    if opts.clear_names && is_name_extension(ext) {
+    if opts.clear_extensions && !ext.is_comment() && !is_name_extension(ext) {
         return false
     }
     true
@@ -202,16 +199,12 @@ priv fn apply_frame_edits(mut frame: bgifsicle.gif.Frame, gct: Option<bgifsicle.
                 match opts.transparent {
                     .None => .None,
                     .Some(cspec) => {
-                        let table: Option<bgifsicle.gif.ColorTable> = match frame.local_color_table {
-                            .Some(lct) => .Some(clone_color_table(lct)),
+                        match frame.local_color_table {
+                            .Some(lct) => .Some(resolve_color_in_table(lct, cspec, "transparent")?),
                             .None => match gct {
-                                .Some(gc) => .Some(clone_color_table(gc)),
-                                .None => .None,
+                                .Some(gc) => .Some(resolve_color_in_table(gc, cspec, "transparent")?),
+                                .None => fail CliError { msg: "transparent: frame has no active color table" },
                             },
-                        }
-                        match table {
-                            .Some(t) => .Some(resolve_color_in_table(t, cspec, "transparent")?),
-                            .None => fail CliError { msg: "transparent: frame has no active color table" },
                         }
                     },
                 }
@@ -392,6 +385,13 @@ pub fn apply_single_frame(g: bgifsicle.gif.GifFile, frame_index: u64, opts: Opti
     let frame = clone_frame(g.frames[frame_index])
     apply_frame_edits(mut frame, out_gct, opts)?
 
+    let fw_u64 = frame.left.to_u64() + frame.width.to_u64()
+    let fh_u64 = frame.top.to_u64() + frame.height.to_u64()
+    let fw: u16 = if fw_u64 > 65535u64 { 65535u16 } else { fw_u64.to_u16() }
+    let fh: u16 = if fh_u64 > 65535u64 { 65535u16 } else { fh_u64.to_u16() }
+    let max_w = if fw > g.screen.width { fw } else { g.screen.width }
+    let max_h = if fh > g.screen.height { fh } else { g.screen.height }
+
     let out_frames: Vec<bgifsicle.gif.Frame> = [frame]
     let out_trailing: Vec<bgifsicle.gif.ExtensionBlock> = []
     for ext in g.trailing_extensions {
@@ -400,7 +400,7 @@ pub fn apply_single_frame(g: bgifsicle.gif.GifFile, frame_index: u64, opts: Opti
         }
     }
     prepend_comments(mut out_frames, mut out_trailing, opts)
-    let (final_w, final_h, final_bg) = resolve_screen_and_bg(g.screen.width, g.screen.height, g.screen.bg_color_index, out_gct, opts)?
+    let (final_w, final_h, final_bg) = resolve_screen_and_bg(max_w, max_h, g.screen.bg_color_index, out_gct, opts)?
 
     bgifsicle.gif.GifFile {
         version: g.version,

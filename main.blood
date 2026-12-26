@@ -61,20 +61,18 @@ priv fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     }
 
     let info_only = opts.info_count == 1
-    if !info_only {
-        match opts.mode {
-            .Some(.Batch) => {
-                if opts.output_path.is_some() {
-                    return die("cannot use --output with --batch")
-                }
-            },
-            .Some(.Explode) => {
-                if opts.output_path.is_some() {
-                    return die("cannot use --output with --explode")
-                }
-            },
-            _ => {},
-        }
+    match opts.mode {
+        .Some(.Batch) => {
+            if opts.output_path.is_some() {
+                return die("cannot use --output with --batch")
+            }
+        },
+        .Some(.Explode) => {
+            if opts.output_path.is_some() {
+                return die("cannot use --output with --explode")
+            }
+        },
+        _ => {},
     }
 
     // Default to stdin if no input files were specified
@@ -84,24 +82,22 @@ priv fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         opts.inputs
     }
 
-    if !info_only {
-        match opts.mode {
-            .Some(.Batch) => {
-                for spec in inputs_spec {
-                    if spec.path == "-" {
-                        return die("--batch cannot modify stdin '-'")
-                    }
+    match opts.mode {
+        .Some(.Batch) => {
+            for spec in inputs_spec {
+                if spec.path == "-" {
+                    return die("--batch cannot modify stdin '-'")
                 }
-            },
-            .Some(.Explode) => {
-                for spec in inputs_spec {
-                    if spec.path == "-" {
-                        return die("--explode cannot operate on stdin '-'")
-                    }
+            }
+        },
+        .Some(.Explode) => {
+            for spec in inputs_spec {
+                if spec.path == "-" {
+                    return die("--explode cannot operate on stdin '-'")
                 }
-            },
-            _ => {},
-        }
+            }
+        },
+        _ => {},
     }
 
     let decoded_gifs: Vec<gif.GifFile> = Vec.with_capacity<gif.GifFile>(inputs_spec.len())
@@ -155,6 +151,8 @@ priv fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
 
     match opts.mode {
         .Some(.Batch) => {
+            // Prepare all outputs before writing so a later validation error leaves inputs untouched.
+            let prepared: Vec<(str, Vec<u8>)> = Vec.with_capacity<(str, Vec<u8>)>(decoded_gifs.len())
             for i in 0..decoded_gifs.len() {
                 let path = inputs_spec[i].path
                 let updated = try {
@@ -162,7 +160,10 @@ priv fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
                 } catch {
                     cli.CliError { msg } => return die("$path: $msg"),
                 }
-                let encoded = gif.encode_gif(updated)
+                prepared.push((path.clone(), gif.encode_gif(updated)))
+            }
+            for item in move prepared {
+                let (path, encoded) = item
                 try {
                     std.sys.Fs.write_atomic(path, encoded)?
                 } catch {
@@ -172,6 +173,8 @@ priv fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
             return 0u8
         },
         .Some(.Explode) => {
+            // Prepare all frame outputs before writing so a validation error creates no partial set.
+            let prepared: Vec<(str, Vec<u8>)> = []
             for i in 0..decoded_gifs.len() {
                 let path = inputs_spec[i].path
                 let selected = try {
@@ -186,12 +189,15 @@ priv fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
                     } catch {
                         cli.CliError { msg } => return die("$path: $msg"),
                     }
-                    let encoded = gif.encode_gif(single)
-                    try {
-                        std.sys.Fs.write(out_path, encoded)?
-                    } catch {
-                        e => return die("$out_path: $e"),
-                    }
+                    prepared.push((out_path, gif.encode_gif(single)))
+                }
+            }
+            for item in move prepared {
+                let (out_path, encoded) = item
+                try {
+                    std.sys.Fs.write(out_path, encoded)?
+                } catch {
+                    e => return die("$out_path: $e"),
                 }
             }
             return 0u8

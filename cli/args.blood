@@ -254,10 +254,16 @@ pub fn parse_frame_spec(spec: str) -> FrameSpec fails { CliError } {
             let start: Option<i64> = if left.is_empty() {
                 .None
             } else if left == "-" && !right.is_empty() {
-                // e.g. "-3-" starts at -3? No, sep_pos >= 1 so left == "-" means input started with "--"
-                // Wait: for "--2", left is "-", right is "2" -> Range(None, Some(-2))!
-                let neg = parse_i64_strict(right)?
-                return .Range { start: .None, end: .Some(-neg) }
+                // For "--N", left is "-", right must be unsigned digits only (reject "---2")
+                let neg = try {
+                    std.num.parse_u64(right)?
+                } catch {
+                    _ => fail CliError { msg: "invalid frame specification '#$spec'" },
+                }
+                if neg > 9223372036854775807u64 {
+                    fail CliError { msg: "frame specification '#$spec' out of range" }
+                }
+                return .Range { start: .None, end: .Some(-(neg.to_i64())) }
             } else {
                 .Some(parse_i64_strict(left)?)
             }
@@ -290,6 +296,17 @@ priv fn add_frame_spec(mut opts: Options, spec: FrameSpec) {
     } else {
         let last_idx = opts.inputs.len() - 1
         opts.inputs[last_idx].frame_specs.push(spec)
+    }
+}
+
+priv fn take_short_arg(args: [str], i: u64, arg: str, j: u64, flag: str) -> (str, u64) fails { CliError } {
+    if j + 1 < arg.len() {
+        (arg[(j + 1)..arg.len()].clone(), i + 1)
+    } else {
+        if i + 1 >= args.len() {
+            fail CliError { msg: "option '-$flag' requires an argument" }
+        }
+        (args[i + 1].clone(), i + 2)
     }
 }
 
@@ -478,87 +495,43 @@ pub fn parse_args(args: [str]) -> Options fails { CliError } {
                     }
                     break i + 1
                 } else if ch == 0x6Fu8 { // 'o'
-                    if j + 1 < arg.len() {
-                        opts.output_path = .Some(arg[(j + 1)..arg.len()].clone())
-                        break i + 1
-                    }
-                    if i + 1 >= args.len() {
-                        fail CliError { msg: "option '-o' requires an argument" }
-                    }
-                    opts.output_path = .Some(args[i + 1].clone())
-                    break i + 2
+                    let (val, ni) = take_short_arg(args, i, arg, j, "o")?
+                    opts.output_path = .Some(val)
+                    break ni
                 } else if ch == 0x64u8 { // 'd'
-                    if j + 1 < arg.len() {
-                        opts.delay_cs = .Some(parse_u16_strict(arg[(j + 1)..arg.len()], "delay")?)
-                        break i + 1
-                    }
-                    if i + 1 >= args.len() {
-                        fail CliError { msg: "option '-d' requires an argument" }
-                    }
-                    opts.delay_cs = .Some(parse_u16_strict(args[i + 1], "delay")?)
-                    break i + 2
+                    let (val, ni) = take_short_arg(args, i, arg, j, "d")?
+                    opts.delay_cs = .Some(parse_u16_strict(val, "delay")?)
+                    break ni
                 } else if ch == 0x44u8 { // 'D'
-                    if j + 1 < arg.len() {
-                        opts.disposal = .Some(parse_disposal(arg[(j + 1)..arg.len()])?)
-                        break i + 1
-                    }
-                    if i + 1 >= args.len() {
-                        fail CliError { msg: "option '-D' requires an argument" }
-                    }
-                    opts.disposal = .Some(parse_disposal(args[i + 1])?)
-                    break i + 2
+                    let (val, ni) = take_short_arg(args, i, arg, j, "D")?
+                    opts.disposal = .Some(parse_disposal(val)?)
+                    break ni
                 } else if ch == 0x70u8 { // 'p'
-                    let val = if j + 1 < arg.len() { arg[(j + 1)..arg.len()] } else {
-                        if i + 1 >= args.len() {
-                            fail CliError { msg: "option '-p' requires an argument" }
-                        }
-                        args[i + 1]
-                    }
+                    let (val, ni) = take_short_arg(args, i, arg, j, "p")?
                     let (px, py) = parse_position(val)?
                     opts.position_x = .Some(px)
                     opts.position_y = .Some(py)
-                    break if j + 1 < arg.len() { i + 1 } else { i + 2 }
+                    break ni
                 } else if ch == 0x53u8 { // 'S'
-                    let val = if j + 1 < arg.len() { arg[(j + 1)..arg.len()] } else {
-                        if i + 1 >= args.len() {
-                            fail CliError { msg: "option '-S' requires an argument" }
-                        }
-                        args[i + 1]
-                    }
+                    let (val, ni) = take_short_arg(args, i, arg, j, "S")?
                     let (sw, sh) = parse_logical_screen(val)?
                     opts.screen_w = .Some(sw)
                     opts.screen_h = .Some(sh)
-                    break if j + 1 < arg.len() { i + 1 } else { i + 2 }
+                    break ni
                 } else if ch == 0x42u8 { // 'B'
-                    let val = if j + 1 < arg.len() { arg[(j + 1)..arg.len()] } else {
-                        if i + 1 >= args.len() {
-                            fail CliError { msg: "option '-B' requires an argument" }
-                        }
-                        args[i + 1]
-                    }
+                    let (val, ni) = take_short_arg(args, i, arg, j, "B")?
                     opts.set_background = true
                     opts.background = .Some(parse_color(val)?)
-                    break if j + 1 < arg.len() { i + 1 } else { i + 2 }
+                    break ni
                 } else if ch == 0x74u8 { // 't'
-                    let val = if j + 1 < arg.len() { arg[(j + 1)..arg.len()] } else {
-                        if i + 1 >= args.len() {
-                            fail CliError { msg: "option '-t' requires an argument" }
-                        }
-                        args[i + 1]
-                    }
+                    let (val, ni) = take_short_arg(args, i, arg, j, "t")?
                     opts.set_transparent = true
                     opts.transparent = .Some(parse_color(val)?)
-                    break if j + 1 < arg.len() { i + 1 } else { i + 2 }
+                    break ni
                 } else if ch == 0x63u8 { // 'c'
-                    if j + 1 < arg.len() {
-                        opts.add_comments.push(arg[(j + 1)..arg.len()].clone())
-                        break i + 1
-                    }
-                    if i + 1 >= args.len() {
-                        fail CliError { msg: "option '-c' requires an argument" }
-                    }
-                    opts.add_comments.push(args[i + 1].clone())
-                    break i + 2
+                    let (val, ni) = take_short_arg(args, i, arg, j, "c")?
+                    opts.add_comments.push(val)
+                    break ni
                 } else {
                     fail CliError { msg: "unrecognized option '$arg'" }
                 }
@@ -632,6 +605,7 @@ test "parse_frame_spec variants" {
     assert (parse_frame_spec("2-")?) == .Range { start: .Some(2), end: .None }
     assert (parse_frame_spec("-3-")?) == .Range { start: .Some(-3), end: .None }
     assert (parse_frame_spec("--2")?) == .Range { start: .None, end: .Some(-2) }
+    assert (try parse_frame_spec("---2")).is_err()
     let bad = try parse_frame_spec("")
     assert bad.is_err()
 }
