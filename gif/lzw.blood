@@ -3,7 +3,7 @@ namespace bgifsicle.gif
 /// Decodes GIF LZW compressed image data (LSB-first bit stream).
 /// `min_code_size` is normally in 2..=8.
 pub fn lzw_decode(min_code_size: u8, compressed: [u8], expected_pixels: u64) -> Vec<u8> fails { GifError } {
-    if min_code_size < 2 || min_code_size > 11 {
+    if min_code_size < 2 || min_code_size > 8 {
         fail .InvalidLzwCodeSize { size: min_code_size }
     }
     let clear_code: u64 = 1u64 << min_code_size.to_u64()
@@ -74,7 +74,7 @@ pub fn lzw_decode(min_code_size: u8, compressed: [u8], expected_pixels: u64) -> 
         }
 
         let in_table = code < next_code
-        if code > next_code {
+        if code > next_code || code >= max_table {
             fail .InvalidLzwData
         }
 
@@ -127,7 +127,7 @@ pub fn lzw_decode(min_code_size: u8, compressed: [u8], expected_pixels: u64) -> 
 
 /// Encodes pixel indices into GIF LZW compressed bytes (LSB-first bit stream).
 pub fn lzw_encode(min_code_size: u8, pixels: [u8]) -> Vec<u8> fails { GifError } {
-    if min_code_size < 2 || min_code_size > 11 {
+    if min_code_size < 2 || min_code_size > 8 {
         fail .InvalidLzwCodeSize { size: min_code_size }
     }
     let clear_code: u64 = 1u64 << min_code_size.to_u64()
@@ -174,17 +174,18 @@ pub fn lzw_encode(min_code_size: u8, pixels: [u8]) -> Vec<u8> fails { GifError }
         let key: i32 = ((ent << 8) | k).to_i32()
         let slot: u64 = (ent * 257 + k * 31) % hash_size
 
-        let found: i64 = loop (s: u64 = slot) {
+        let probe: (i64, u64) = loop (s: u64 = slot) {
             let existing = keys[s]
             if existing == -1i32 {
-                break -1i64
+                break (-1i64, s)
             }
             if existing == key {
-                break vals[s].to_i64()
+                break (vals[s].to_i64(), s)
             }
             let next_s = if s + 1 >= hash_size { 0 } else { s + 1 }
             continue(next_s)
         }
+        let (found, empty_slot) = probe
 
         if found >= 0 {
             ent = found.to_u64()
@@ -199,16 +200,8 @@ pub fn lzw_encode(min_code_size: u8, pixels: [u8]) -> Vec<u8> fails { GifError }
             }
 
             if next_code < max_table {
-                // Insert into first empty slot
-                let insert_slot: u64 = loop (s: u64 = slot) {
-                    if keys[s] == -1i32 {
-                        break s
-                    }
-                    let next_s = if s + 1 >= hash_size { 0 } else { s + 1 }
-                    continue(next_s)
-                }
-                keys[insert_slot] = key
-                vals[insert_slot] = next_code.to_u16()
+                keys[empty_slot] = key
+                vals[empty_slot] = next_code.to_u16()
                 next_code = next_code + 1
                 if next_code > (1u64 << code_size) && code_size < 12 {
                     code_size = code_size + 1

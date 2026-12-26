@@ -658,33 +658,23 @@ pub fn parse_args(args: [str]) -> Options fails { CliError } {
                         let rest = arg[(j + 1)..arg.len()]
                         if rest == "keep-empty" {
                             opts.keep_empty = true
-                            break i + 1
                         } else if rest == "no-keep-empty" {
                             opts.keep_empty = false
-                            break i + 1
+                        } else if rest == "0" {
+                            set_optimize(mut opts, .None)?
+                        } else if rest == "1" {
+                            set_optimize(mut opts, .Level1)?
+                        } else if rest == "2" {
+                            set_optimize(mut opts, .Level2)?
+                        } else if rest == "3" {
+                            set_optimize(mut opts, .Level3)?
                         } else {
-                            let next_b = arg.byte(j + 1)
-                            if next_b == 0x30u8 { // '0'
-                                set_optimize(mut opts, .None)?
-                                continue(j + 2)
-                            } else if next_b == 0x31u8 { // '1'
-                                set_optimize(mut opts, .Level1)?
-                                continue(j + 2)
-                            } else if next_b == 0x32u8 { // '2'
-                                set_optimize(mut opts, .Level2)?
-                                continue(j + 2)
-                            } else if next_b == 0x33u8 { // '3'
-                                set_optimize(mut opts, .Level3)?
-                                continue(j + 2)
-                            } else {
-                                set_optimize(mut opts, .Level1)?
-                                continue(j + 1)
-                            }
+                            fail CliError { msg: "invalid optimization level '$rest' (expected 0, 1, 2, 3, keep-empty, or no-keep-empty)" }
                         }
                     } else {
                         set_optimize(mut opts, .Level1)?
-                        break i + 1
                     }
+                    break i + 1
                 } else if ch == 0x6Cu8 { // 'l' (optional attached arg)
                     opts.set_loop = true
                     if j + 1 < arg.len() {
@@ -999,4 +989,7 @@ test "parse_args optimize and unoptimize flags" {
     assert (try parse_args(["-U", "-O1", "a.gif"])).is_err()
     assert (try parse_args(["-O2", "--unoptimize", "a.gif"])).is_err()
     assert (try parse_args(["--optimize=9", "a.gif"])).is_err()
+    assert (try parse_args(["-Obogus", "a.gif"])).is_err()
+    assert (try parse_args(["-O9", "a.gif"])).is_err()
+    assert (try parse_args(["-O20", "a.gif"])).is_err()
 }

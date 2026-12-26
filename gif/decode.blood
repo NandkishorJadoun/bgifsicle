@@ -268,9 +268,6 @@ pub fn deinterlace(width: u64, height: u64, src: [u8]) -> Vec<u8> {
         return []
     }
     let total = width * height
-    if src.len() < total {
-        return Vec.filled<u8>(total, 0u8)
-    }
     let out: Vec<u8> = Vec.filled<u8>(total, 0u8)
     let starts: [u64; 4] = [0, 4, 2, 1]
     let steps: [u64; 4] = [8, 8, 4, 2]
@@ -280,8 +277,12 @@ pub fn deinterlace(width: u64, height: u64, src: [u8]) -> Vec<u8> {
         let step: u64 = steps[p]
         while row < height {
             let s_off = src_row * width
+            if s_off >= src.len() {
+                return out
+            }
             let d_off = row * width
-            for x in 0..width {
+            let copy_len = if s_off + width <= src.len() { width } else { src.len() - s_off }
+            for x in 0..copy_len {
                 out[d_off + x] = src[s_off + x]
             }
             src_row = src_row + 1
