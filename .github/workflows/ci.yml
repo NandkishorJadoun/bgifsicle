@@ -59,7 +59,7 @@ jobs:
 
       - name: Lint and dead-code check
         run: |
-          out="$(blood lint --dead --entry bgifsicle.main || true)"
+          out="$(blood lint --dead --entry bgifsicle.main 2>&1 || true)"
           echo "$out"
           echo "$out" | grep -q '^dead: none (0 definitions, 0 lines)$'
 
