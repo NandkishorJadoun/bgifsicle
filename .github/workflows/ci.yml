@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: "0.0.23"
+
+jobs:
+  check-test-build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang gifsicle
+
+      - name: Cache Blood toolchain
+        id: cache-blood
+        uses: actions/cache@v4
+        with:
+          path: ~/.blood
+          key: blood-linux-x86_64-${{ env.BLOOD_VERSION }}
+
+      - name: Install Blood toolchain
+        if: steps.cache-blood.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$HOME/.blood"
+          url="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+          curl -fsSL "$url" | tar -xz -C "$HOME/.blood" --strip-components=1
+
+      - name: Add Blood to PATH
+        run: echo "$HOME/.blood" >> "$GITHUB_PATH"
+
+      - name: Verify toolchain
+        run: |
+          blood --version
+          gifsicle --version | head -n 1
+
+      - name: Typecheck and ownership check
+        run: blood check
+
+      - name: Unit tests
+        run: blood test
+
+      - name: Lint and dead-code check
+        run: |
+          out="$(blood lint --dead --entry bgifsicle.main || true)"
+          echo "$out"
+          echo "$out" | grep -q '^dead: none (0 definitions, 0 lines)$'
+
+      - name: Release build & binary size check
+        run: |
+          blood build --release
+          bytes="$(stat -c%s ./bgifsicle)"
+          echo "bgifsicle release binary size: ${bytes} bytes"
+          if [ "$bytes" -gt 614400 ]; then
+            echo "error: release binary exceeded 600 KiB budget (${bytes} bytes)" >&2
+            exit 1
+          fi
+
+      - name: Differential tests vs gifsicle
+        run: ./tests/diff_test.sh
