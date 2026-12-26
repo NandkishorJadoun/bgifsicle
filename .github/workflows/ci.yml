@@ -32,10 +32,16 @@ jobs:
 
       - name: Install Blood toolchain
         if: steps.cache-blood.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p "$HOME/.blood"
-          url="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
-          curl -fsSL "$url" | tar -xz -C "$HOME/.blood"
+          gh release download "v${BLOOD_VERSION}" \
+            --repo anomalyco/blood \
+            --pattern "blood-${BLOOD_VERSION}-linux-x86_64.tar.gz" \
+            --dir /tmp
+          tar -xzf "/tmp/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz" -C "$HOME/.blood"
+          rm -f "/tmp/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
 
       - name: Add Blood to PATH
         run: echo "$HOME/.blood" >> "$GITHUB_PATH"
