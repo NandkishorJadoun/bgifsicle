@@ -49,6 +49,73 @@ pub fn select_frame_indices(specs: [FrameSpec], frame_count: u64) -> Vec<u64> fa
                     }
                 }
             },
+            .Name(name) => {
+                fail CliError { msg: "cannot resolve frame name '#$name' without frame metadata" }
+            },
+        }
+    }
+    out
+}
+
+/// Resolves a list of FrameSpecs (including `#name`) against `frames`, returning indices in order.
+pub fn select_frame_indices_for_gif(specs: [FrameSpec], frames: [bgifsicle.gif.Frame]) -> Vec<u64> fails { CliError } {
+    let frame_count = frames.len()
+    if specs.is_empty() {
+        let all: Vec<u64> = Vec.with_capacity<u64>(frame_count)
+        for i in 0..frame_count {
+            all.push(i)
+        }
+        return all
+    }
+    let out: Vec<u64> = []
+    for spec in specs {
+        match spec {
+            .Index(raw) => {
+                let r = resolve_index(raw, frame_count)
+                if r < 0 || r >= frame_count.to_i64() {
+                    fail CliError { msg: "frame #$raw out of range (image has $frame_count frames)" }
+                }
+                out.push(r.to_u64())
+            },
+            .Range { start, end } => {
+                let lo: i64 = match start {
+                    .Some(s) => resolve_index(s, frame_count),
+                    .None => 0i64,
+                }
+                let hi: i64 = match end {
+                    .Some(e) => resolve_index(e, frame_count),
+                    .None => frame_count.to_i64() - 1,
+                }
+                if frame_count == 0 {
+                    continue
+                }
+                let clo = std.num.max(lo, 0i64)
+                let chi = std.num.min(hi, frame_count.to_i64() - 1)
+                if clo <= chi {
+                    let cur = clo
+                    while cur <= chi {
+                        out.push(cur.to_u64())
+                        cur = cur + 1
+                    }
+                }
+            },
+            .Name(name) => {
+                let found: Option<u64> = loop (i: u64 = 0) {
+                    if i >= frame_count {
+                        break .None
+                    }
+                    if frames[i].name() is .Some(fn_name) {
+                        if fn_name == name {
+                            break .Some(i)
+                        }
+                    }
+                    continue(i + 1)
+                }
+                match found {
+                    .Some(idx) => out.push(idx),
+                    .None => fail CliError { msg: "no frame named '#$name'" },
+                }
+            },
         }
     }
     out
@@ -101,8 +168,18 @@ priv fn clone_frame(f: bgifsicle.gif.Frame) -> bgifsicle.gif.Frame {
 }
 
 priv fn is_name_extension(ext: bgifsicle.gif.ExtensionBlock) -> bool {
-    // gifsicle 1.96 encodes frame names with extension label 0xCE
-    ext.label == 0xCEu8
+    ext.is_name()
+}
+
+priv fn set_frame_name(mut frame: bgifsicle.gif.Frame, name: str) {
+    let kept: Vec<bgifsicle.gif.ExtensionBlock> = []
+    for ext in frame.leading_extensions {
+        if !ext.is_name() {
+            kept.push(clone_extension(ext))
+        }
+    }
+    kept.push(bgifsicle.gif.make_name_extension(name))
+    frame.leading_extensions = kept
 }
 
 priv fn should_keep_extension(ext: bgifsicle.gif.ExtensionBlock, opts: Options) -> bool {
@@ -273,9 +350,194 @@ priv fn color_tables_equal(a: Option<bgifsicle.gif.ColorTable>, b: Option<bgifsi
     }
 }
 
+priv fn expand_bounds(fw_val: u16, fh_val: u16, left: u16, top: u16, mut max_w: u16, mut max_h: u16) {
+    let fw_u64 = left.to_u64() + fw_val.to_u64()
+    let fh_u64 = top.to_u64() + fh_val.to_u64()
+    let fw: u16 = if fw_u64 > 65535u64 { 65535u16 } else { fw_u64.to_u16() }
+    let fh: u16 = if fh_u64 > 65535u64 { 65535u16 } else { fh_u64.to_u16() }
+    if fw > max_w { max_w = fw }
+    if fh > max_h { max_h = fh }
+}
+
+priv fn collect_frames_from_inputs(
+    inputs: [bgifsicle.gif.GifFile],
+    specs: [InputSpec],
+    out_gct: Option<bgifsicle.gif.ColorTable>,
+    is_base: bool,
+    mut out_version: bgifsicle.gif.GifVersion,
+    mut max_w: u16,
+    mut max_h: u16,
+    mut out_trailing: Vec<bgifsicle.gif.ExtensionBlock>,
+    opts: Options,
+) -> Vec<bgifsicle.gif.Frame> fails { CliError } {
+    let result: Vec<bgifsicle.gif.Frame> = []
+    for idx in 0..inputs.len() {
+        let g = inputs[idx]
+        if g.version == .V89a {
+            out_version = .V89a
+        }
+        let fspecs: [FrameSpec] = if idx < specs.len() {
+            specs[idx].frame_specs.view_of()
+        } else {
+            []
+        }
+        let pending_name: Option<str> = if idx < specs.len() {
+            specs[idx].name
+        } else {
+            .None
+        }
+        let selected = select_frame_indices_for_gif(fspecs, g.frames.view_of())?
+        let same_gct = (is_base && idx == 0) || color_tables_equal(g.screen.global_color_table, out_gct)
+
+        let first_frame = true
+        for fi in selected {
+            let frame = clone_frame(g.frames[fi])
+
+            // Promote differing input GCT to frame-level LCT for lossless merge
+            if frame.local_color_table.is_none() && !same_gct {
+                if g.screen.global_color_table is .Some(gct) {
+                    frame.local_color_table = .Some(clone_color_table(gct))
+                    frame.sorted = g.screen.sorted
+                }
+            }
+
+            apply_frame_edits(mut frame, out_gct, opts)?
+            if first_frame {
+                if pending_name is .Some(nm) {
+                    set_frame_name(mut frame, nm)
+                }
+                first_frame = false
+            }
+
+            expand_bounds(frame.width, frame.height, frame.left, frame.top, mut max_w, mut max_h)
+            result.push(frame)
+        }
+
+        // Preserve logical screen dimensions from inputs too
+        if g.screen.width > max_w { max_w = g.screen.width }
+        if g.screen.height > max_h { max_h = g.screen.height }
+
+        // Keep trailing extensions from inputs
+        for ext in g.trailing_extensions {
+            if should_keep_extension(ext, opts) {
+                out_trailing.push(clone_extension(ext))
+            }
+        }
+    }
+    result
+}
+
+priv fn index_in_list(list: [u64], target: u64) -> bool {
+    for x in list {
+        if x == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn apply_frame_actions(
+    mut out_frames: Vec<bgifsicle.gif.Frame>,
+    mut out_trailing: Vec<bgifsicle.gif.ExtensionBlock>,
+    out_gct: Option<bgifsicle.gif.ColorTable>,
+    mut out_version: bgifsicle.gif.GifVersion,
+    mut max_w: u16,
+    mut max_h: u16,
+    actions: [FrameAction],
+    action_gifs: [Vec<bgifsicle.gif.GifFile>],
+    opts: Options,
+) fails { CliError } {
+    for ai in 0..actions.len() {
+        let act = actions[ai]
+        let agifs: [bgifsicle.gif.GifFile] = if ai < action_gifs.len() {
+            action_gifs[ai].view_of()
+        } else {
+            []
+        }
+        match act {
+            .Delete(targets) => {
+                let matched = select_frame_indices_for_gif(targets.view_of(), out_frames.view_of())?
+                let kept: Vec<bgifsicle.gif.Frame> = []
+                for fi in 0..out_frames.len() {
+                    if !index_in_list(matched.view_of(), fi) {
+                        kept.push(clone_frame(out_frames[fi]))
+                    }
+                }
+                out_frames = kept
+            },
+            .Append(inputs) => {
+                let added = collect_frames_from_inputs(
+                    agifs, inputs.view_of(), out_gct, false,
+                    mut out_version, mut max_w, mut max_h, mut out_trailing, opts,
+                )?
+                for f in move added {
+                    out_frames.push(move f)
+                }
+            },
+            .InsertBefore { target, inputs } => {
+                let matched = select_frame_indices_for_gif([target.clone()], out_frames.view_of())?
+                if matched.is_empty() {
+                    fail CliError { msg: "option '--insert-before' target matched no frames" }
+                }
+                let insert_at = matched[0]
+                let added = collect_frames_from_inputs(
+                    agifs, inputs.view_of(), out_gct, false,
+                    mut out_version, mut max_w, mut max_h, mut out_trailing, opts,
+                )?
+                let rebuilt: Vec<bgifsicle.gif.Frame> = Vec.with_capacity<bgifsicle.gif.Frame>(out_frames.len() + added.len())
+                for fi in 0..out_frames.len() {
+                    if fi == insert_at {
+                        for af in added {
+                            rebuilt.push(clone_frame(af))
+                        }
+                    }
+                    rebuilt.push(clone_frame(out_frames[fi]))
+                }
+                out_frames = rebuilt
+            },
+            .Replace { targets, inputs } => {
+                let matched = select_frame_indices_for_gif(targets.view_of(), out_frames.view_of())?
+                if matched.is_empty() {
+                    fail CliError { msg: "option '--replace' target matched no frames" }
+                }
+                let first_idx = matched[0]
+                let inherited_name = out_frames[first_idx].name()
+                let added = collect_frames_from_inputs(
+                    agifs, inputs.view_of(), out_gct, false,
+                    mut out_version, mut max_w, mut max_h, mut out_trailing, opts,
+                )?
+                if !added.is_empty() && added[0].name().is_none() {
+                    if inherited_name is .Some(nm) {
+                        set_frame_name(mut added[0], nm)
+                    }
+                }
+                let rebuilt: Vec<bgifsicle.gif.Frame> = []
+                let inserted = false
+                for fi in 0..out_frames.len() {
+                    if fi == first_idx && !inserted {
+                        for af in added {
+                            rebuilt.push(clone_frame(af))
+                        }
+                        inserted = true
+                    }
+                    if !index_in_list(matched.view_of(), fi) {
+                        rebuilt.push(clone_frame(out_frames[fi]))
+                    }
+                }
+                out_frames = rebuilt
+            },
+        }
+    }
+}
+
 /// Applies frame selection, multi-file merging (with GCT->LCT promotion and
-/// max screen expansion), and metadata edits.
-pub fn apply_ops(inputs: [bgifsicle.gif.GifFile], specs: [InputSpec], opts: Options) -> bgifsicle.gif.GifFile fails { CliError } {
+/// max screen expansion), ordered frame-change actions, and metadata edits.
+pub fn apply_ops_with_actions(
+    inputs: [bgifsicle.gif.GifFile],
+    specs: [InputSpec],
+    action_gifs: [Vec<bgifsicle.gif.GifFile>],
+    opts: Options,
+) -> bgifsicle.gif.GifFile fails { CliError } {
     if inputs.is_empty() {
         fail CliError { msg: "no input GIF files" }
     }
@@ -298,56 +560,18 @@ pub fn apply_ops(inputs: [bgifsicle.gif.GifFile], specs: [InputSpec], opts: Opti
         first.loop_count
     }
 
-    let out_frames: Vec<bgifsicle.gif.Frame> = []
     let out_trailing: Vec<bgifsicle.gif.ExtensionBlock> = []
+    let out_frames = collect_frames_from_inputs(
+        inputs, specs, out_gct, true,
+        mut out_version, mut max_w, mut max_h, mut out_trailing, opts,
+    )?
 
-    for idx in 0..inputs.len() {
-        let g = inputs[idx]
-        if g.version == .V89a {
-            out_version = .V89a
-        }
-        let fspecs: [FrameSpec] = if idx < specs.len() {
-            specs[idx].frame_specs.view_of()
-        } else {
-            []
-        }
-        let selected = select_frame_indices(fspecs, g.frames.len())?
-        let same_gct = idx == 0 || color_tables_equal(g.screen.global_color_table, out_gct)
-
-        for fi in selected {
-            let frame = clone_frame(g.frames[fi])
-
-            // Promote differing input GCT to frame-level LCT for lossless merge
-            if frame.local_color_table.is_none() && !same_gct {
-                if g.screen.global_color_table is .Some(gct) {
-                    frame.local_color_table = .Some(clone_color_table(gct))
-                    frame.sorted = g.screen.sorted
-                }
-            }
-
-            apply_frame_edits(mut frame, out_gct, opts)?
-
-            // Expand logical screen to cover frame bounds (guard against u16 overflow)
-            let fw_u64 = frame.left.to_u64() + frame.width.to_u64()
-            let fh_u64 = frame.top.to_u64() + frame.height.to_u64()
-            let fw: u16 = if fw_u64 > 65535u64 { 65535u16 } else { fw_u64.to_u16() }
-            let fh: u16 = if fh_u64 > 65535u64 { 65535u16 } else { fh_u64.to_u16() }
-            if fw > max_w { max_w = fw }
-            if fh > max_h { max_h = fh }
-
-            out_frames.push(frame)
-        }
-
-        // Preserve logical screen dimensions from inputs too
-        if g.screen.width > max_w { max_w = g.screen.width }
-        if g.screen.height > max_h { max_h = g.screen.height }
-
-        // Keep trailing extensions from inputs
-        for ext in g.trailing_extensions {
-            if should_keep_extension(ext, opts) {
-                out_trailing.push(clone_extension(ext))
-            }
-        }
+    if !opts.actions.is_empty() {
+        apply_frame_actions(
+            mut out_frames, mut out_trailing, out_gct,
+            mut out_version, mut max_w, mut max_h,
+            opts.actions.view_of(), action_gifs, opts,
+        )?
     }
 
     prepend_comments(mut out_frames, mut out_trailing, opts)
@@ -368,6 +592,11 @@ pub fn apply_ops(inputs: [bgifsicle.gif.GifFile], specs: [InputSpec], opts: Opti
         frames: out_frames,
         trailing_extensions: out_trailing,
     }
+}
+
+/// Applies frame selection, multi-file merging, and metadata edits without frame-change actions.
+pub fn apply_ops(inputs: [bgifsicle.gif.GifFile], specs: [InputSpec], opts: Options) -> bgifsicle.gif.GifFile fails { CliError } {
+    apply_ops_with_actions(inputs, specs, [], opts)?
 }
 
 /// Extracts a single frame into a standalone GifFile for `--explode`, preserving

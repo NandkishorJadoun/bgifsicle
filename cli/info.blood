@@ -76,13 +76,13 @@ pub fn format_info(path: str, gif: bgifsicle.gif.GifFile, selected: [u64]) -> st
     let ext_count: u64 = 0
     for f in gif.frames {
         for ext in f.leading_extensions {
-            if !ext.is_comment() {
+            if !ext.is_comment() && !ext.is_name() {
                 ext_count = ext_count + 1
             }
         }
     }
     for ext in gif.trailing_extensions {
-        if !ext.is_comment() {
+        if !ext.is_comment() && !ext.is_name() {
             ext_count = ext_count + 1
         }
     }
@@ -92,7 +92,11 @@ pub fn format_info(path: str, gif: bgifsicle.gif.GifFile, selected: [u64]) -> st
 
     for i in selected {
         let f = gif.frames[i]
-        out.push("  + image #$i ${f.width}x${f.height}")
+        out.push("  + image #$i")
+        if f.name() is .Some(name) {
+            out.push(" #$name")
+        }
+        out.push(" ${f.width}x${f.height}")
         if f.left != 0 || f.top != 0 {
             out.push(" at ${f.left},${f.top}")
         }

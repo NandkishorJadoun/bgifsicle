@@ -69,6 +69,11 @@ pub fn ExtensionBlock.is_comment(ext: ExtensionBlock) -> bool {
     ext.label == 0xFEu8
 }
 
+pub fn ExtensionBlock.is_name(ext: ExtensionBlock) -> bool {
+    // gifsicle 1.96 encodes frame names with extension label 0xCE
+    ext.label == 0xCEu8
+}
+
 pub struct ImageData {
     pub lzw_min_code_size: u8
     /// Raw wire sub-blocks (`[len][bytes...]* 0x00`). Empty when decoded in info-only mode.
@@ -130,10 +135,25 @@ pub fn GifError.message(e: GifError) -> str {
     }
 }
 
+pub fn Frame.name(f: Frame) -> Option<str> {
+    for ext in f.leading_extensions {
+        if ext.is_name() {
+            return .Some(std.text.from_utf8_lossy(ext.payload()))
+        }
+    }
+    .None
+}
+
 pub fn make_comment_extension(text: str) -> ExtensionBlock {
     let bytes = std.bytes.of_str(text)
     let sub_blocks = pack_sub_blocks(bytes)
     ExtensionBlock { label: 0xFEu8, sub_blocks }
+}
+
+pub fn make_name_extension(name: str) -> ExtensionBlock {
+    let bytes = std.bytes.of_str(name)
+    let sub_blocks = pack_sub_blocks(bytes)
+    ExtensionBlock { label: 0xCEu8, sub_blocks }
 }
 
 pub fn pack_sub_blocks(data: [u8]) -> Vec<Vec<u8>> {

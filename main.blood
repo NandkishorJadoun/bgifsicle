@@ -77,7 +77,7 @@ priv fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
 
     // Default to stdin if no input files were specified
     let inputs_spec: Vec<cli.InputSpec> = if opts.inputs.is_empty() {
-        [cli.InputSpec { path: "-", frame_specs: [] }]
+        [cli.InputSpec { path: "-", frame_specs: [], name: .None }]
     } else {
         opts.inputs
     }
@@ -119,13 +119,41 @@ priv fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         decoded_gifs.push(g)
     }
 
+    // Load any GIFs referenced by --append / --insert-before / --replace actions
+    let action_gifs: Vec<Vec<gif.GifFile>> = Vec.with_capacity<Vec<gif.GifFile>>(opts.actions.len())
+    if !info_only {
+        for act in opts.actions {
+            let group: Vec<gif.GifFile> = []
+            let act_inputs: [cli.InputSpec] = match act {
+                .Delete(_) => [],
+                .Append(ins) => ins.view_of(),
+                .InsertBefore { target: _, inputs: ins } => ins.view_of(),
+                .Replace { targets: _, inputs: ins } => ins.view_of(),
+            }
+            for spec in act_inputs {
+                let raw = try {
+                    read_input(spec.path)?
+                } catch {
+                    e => return die("${spec.path}: $e"),
+                }
+                let g = try {
+                    gif.decode_gif(raw)?
+                } catch {
+                    e => return die("${spec.path}: ${e.message()}"),
+                }
+                group.push(g)
+            }
+            action_gifs.push(group)
+        }
+    }
+
     // -I / --info: if info_count == 1, print to stdout and exit without writing GIF.
     // If info_count >= 2 (-I -I), print to stderr and still emit output GIF.
     if opts.info_count > 0 {
         for i in 0..decoded_gifs.len() {
             let label = if inputs_spec[i].path == "-" { "<stdin>" } else { inputs_spec[i].path }
             let selected = try {
-                cli.select_frame_indices(inputs_spec[i].frame_specs.view_of(), decoded_gifs[i].frames.len())?
+                cli.select_frame_indices_for_gif(inputs_spec[i].frame_specs.view_of(), decoded_gifs[i].frames.view_of())?
             } catch {
                 cli.CliError { msg } => return die("$label: $msg"),
             }
@@ -156,7 +184,7 @@ priv fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
             for i in 0..decoded_gifs.len() {
                 let path = inputs_spec[i].path
                 let updated = try {
-                    cli.apply_ops(decoded_gifs.view_of()[i..(i + 1)], inputs_spec.view_of()[i..(i + 1)], opts)?
+                    cli.apply_ops_with_actions(decoded_gifs.view_of()[i..(i + 1)], inputs_spec.view_of()[i..(i + 1)], action_gifs.view_of(), opts)?
                 } catch {
                     cli.CliError { msg } => return die("$path: $msg"),
                 }
@@ -177,19 +205,37 @@ priv fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
             let prepared: Vec<(str, Vec<u8>)> = []
             for i in 0..decoded_gifs.len() {
                 let path = inputs_spec[i].path
-                let selected = try {
-                    cli.select_frame_indices(inputs_spec[i].frame_specs.view_of(), decoded_gifs[i].frames.len())?
-                } catch {
-                    cli.CliError { msg } => return die("$path: $msg"),
-                }
-                for fi in selected {
-                    let out_path = format_explode_path(path, fi)
-                    let single = try {
-                        cli.apply_single_frame(decoded_gifs[i], fi, opts)?
+                if !opts.actions.is_empty() {
+                    let updated = try {
+                        cli.apply_ops_with_actions(decoded_gifs.view_of()[i..(i + 1)], inputs_spec.view_of()[i..(i + 1)], action_gifs.view_of(), opts)?
                     } catch {
                         cli.CliError { msg } => return die("$path: $msg"),
                     }
-                    prepared.push((out_path, gif.encode_gif(single)))
+                    let no_edit_opts = cli.Options.default()
+                    for fi in 0..updated.frames.len() {
+                        let out_path = format_explode_path(path, fi)
+                        let single = try {
+                            cli.apply_single_frame(updated, fi, no_edit_opts)?
+                        } catch {
+                            cli.CliError { msg } => return die("$path: $msg"),
+                        }
+                        prepared.push((out_path, gif.encode_gif(single)))
+                    }
+                } else {
+                    let selected = try {
+                        cli.select_frame_indices_for_gif(inputs_spec[i].frame_specs.view_of(), decoded_gifs[i].frames.view_of())?
+                    } catch {
+                        cli.CliError { msg } => return die("$path: $msg"),
+                    }
+                    for fi in selected {
+                        let out_path = format_explode_path(path, fi)
+                        let single = try {
+                            cli.apply_single_frame(decoded_gifs[i], fi, opts)?
+                        } catch {
+                            cli.CliError { msg } => return die("$path: $msg"),
+                        }
+                        prepared.push((out_path, gif.encode_gif(single)))
+                    }
                 }
             }
             for item in move prepared {
@@ -204,7 +250,7 @@ priv fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         },
         _ => {
             let merged = try {
-                cli.apply_ops(decoded_gifs, inputs_spec, opts)?
+                cli.apply_ops_with_actions(decoded_gifs, inputs_spec, action_gifs.view_of(), opts)?
             } catch {
                 cli.CliError { msg } => return die(msg),
             }

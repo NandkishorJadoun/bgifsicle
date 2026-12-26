@@ -5,15 +5,24 @@ pub struct CliError {
     pub msg: str
 }
 
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub enum FrameSpec {
     Index(i64),
     Range { start: Option<i64>, end: Option<i64> },
+    Name(str),
 }
 
 pub struct InputSpec {
     pub path: str // "-" means stdin
     pub frame_specs: Vec<FrameSpec>
+    pub name: Option<str>
+}
+
+pub enum FrameAction {
+    Delete(Vec<FrameSpec>),
+    Append(Vec<InputSpec>),
+    InsertBefore { target: FrameSpec, inputs: Vec<InputSpec> },
+    Replace { targets: Vec<FrameSpec>, inputs: Vec<InputSpec> },
 }
 
 @derive(Copy, Eq, Show)
@@ -52,6 +61,7 @@ pub struct Options {
     pub clear_names: bool
     pub add_comments: Vec<str>
     pub inputs: Vec<InputSpec>
+    pub actions: Vec<FrameAction>
 }
 
 pub fn Options.default() -> Options {
@@ -78,6 +88,7 @@ pub fn Options.default() -> Options {
         clear_names: false,
         add_comments: [],
         inputs: [],
+        actions: [],
     }
 }
 
@@ -215,10 +226,31 @@ priv fn parse_u16_strict(s: str, label: str) -> u16 fails { CliError } {
 }
 
 /// Parses a gifsicle frame spec body (WITHOUT the leading `#`):
-/// `N`, `-N`, `A-B`, `A-`, `-B`.
+/// `N`, `-N`, `A-B`, `A-`, `-B`, or a frame `name`.
 pub fn parse_frame_spec(spec: str) -> FrameSpec fails { CliError } {
     if spec.is_empty() {
         fail CliError { msg: "empty frame specification '#'" }
+    }
+    let first = spec.byte(0)
+    let looks_numeric = (first >= 0x30u8 && first <= 0x39u8) || first == 0x2Du8 // '0'..'9' or '-'
+    if !looks_numeric {
+        return .Name(spec.clone())
+    }
+    // Check if a numeric-looking spec with digits actually contains non-digit/non-'-' chars (e.g. `#0foo`)
+    if first != 0x2Du8 {
+        let all_num = loop (k: u64 = 0) {
+            if k >= spec.len() {
+                break true
+            }
+            let b = spec.byte(k)
+            if !((b >= 0x30u8 && b <= 0x39u8) || b == 0x2Du8) {
+                break false
+            }
+            continue(k + 1)
+        }
+        if !all_num {
+            return .Name(spec.clone())
+        }
     }
     // Look for a range separator `-` that isn't a leading negative sign.
     // Cases:
@@ -289,14 +321,57 @@ priv fn parse_loopcount_val(s: str) -> bgifsicle.gif.LoopCount fails { CliError 
     }
 }
 
-priv fn add_frame_spec(mut opts: Options, spec: FrameSpec) {
-    if opts.inputs.is_empty() {
+priv fn add_frame_spec_to(mut list: Vec<InputSpec>, spec: FrameSpec, mut pending_name: Option<str>) {
+    if list.is_empty() {
         // Standalone `#spec` before any file applies to stdin
-        opts.inputs.push(InputSpec { path: "-", frame_specs: [spec] })
+        list.push(InputSpec { path: "-", frame_specs: [spec.clone()], name: pending_name })
+        pending_name = .None
     } else {
-        let last_idx = opts.inputs.len() - 1
-        opts.inputs[last_idx].frame_specs.push(spec)
+        let last_idx = list.len() - 1
+        list[last_idx].frame_specs.push(spec.clone())
     }
+}
+
+priv fn flush_action(
+    mut opts: Options,
+    mut active_action: u8,
+    mut action_targets: Vec<FrameSpec>,
+    mut action_inputs: Vec<InputSpec>,
+) fails { CliError } {
+    if active_action == 0 {
+        return
+    }
+    if active_action == 1 {
+        if action_targets.is_empty() {
+            fail CliError { msg: "option '--delete' requires at least one frame specification" }
+        }
+        opts.actions.push(.Delete(action_targets))
+    } else if active_action == 2 {
+        if action_inputs.is_empty() {
+            fail CliError { msg: "option '--append' requires at least one input GIF" }
+        }
+        opts.actions.push(.Append(action_inputs))
+    } else if active_action == 3 {
+        if action_targets.is_empty() {
+            fail CliError { msg: "option '--insert-before' requires a target frame specification" }
+        }
+        if action_inputs.is_empty() {
+            fail CliError { msg: "option '--insert-before' requires at least one input GIF" }
+        }
+        let target = action_targets[0].clone()
+        opts.actions.push(.InsertBefore { target, inputs: action_inputs })
+    } else if active_action == 4 {
+        if action_targets.is_empty() {
+            fail CliError { msg: "option '--replace' requires at least one target frame specification" }
+        }
+        if action_inputs.is_empty() {
+            fail CliError { msg: "option '--replace' requires at least one input GIF" }
+        }
+        opts.actions.push(.Replace { targets: action_targets, inputs: action_inputs })
+    }
+    action_targets = []
+    action_inputs = []
+    active_action = 0
 }
 
 priv fn take_short_arg(args: [str], i: u64, arg: str, j: u64, flag: str) -> (str, u64) fails { CliError } {
@@ -314,8 +389,13 @@ priv fn take_short_arg(args: [str], i: u64, arg: str, j: u64, flag: str) -> (str
 pub fn parse_args(args: [str]) -> Options fails { CliError } {
     let opts = Options.default()
     let end_of_opts = false
+    let pending_name: Option<str> = .None
+    let active_action: u8 = 0
+    let action_targets: Vec<FrameSpec> = []
+    let action_inputs: Vec<InputSpec> = []
     loop (i: u64 = 0) {
         if i >= args.len() {
+            flush_action(mut opts, mut active_action, mut action_targets, mut action_inputs)?
             break opts
         }
         let arg = args[i]
@@ -340,6 +420,34 @@ pub fn parse_args(args: [str]) -> Options fails { CliError } {
                 continue(i + 1)
             } else if arg == "--explode" {
                 set_mode(mut opts, .Explode)?
+                continue(i + 1)
+            } else if arg == "--delete" {
+                flush_action(mut opts, mut active_action, mut action_targets, mut action_inputs)?
+                active_action = 1
+                continue(i + 1)
+            } else if arg == "--append" {
+                flush_action(mut opts, mut active_action, mut action_targets, mut action_inputs)?
+                active_action = 2
+                continue(i + 1)
+            } else if arg == "--insert-before" {
+                flush_action(mut opts, mut active_action, mut action_targets, mut action_inputs)?
+                active_action = 3
+                continue(i + 1)
+            } else if arg == "--replace" {
+                flush_action(mut opts, mut active_action, mut action_targets, mut action_inputs)?
+                active_action = 4
+                continue(i + 1)
+            } else if arg == "--done" {
+                flush_action(mut opts, mut active_action, mut action_targets, mut action_inputs)?
+                continue(i + 1)
+            } else if arg == "--name" {
+                if i + 1 >= args.len() {
+                    fail CliError { msg: "option '--name' requires an argument" }
+                }
+                pending_name = .Some(args[i + 1].clone())
+                continue(i + 2)
+            } else if arg.starts_with("--name=") {
+                pending_name = .Some(arg[7..arg.len()].clone())
                 continue(i + 1)
             } else if arg == "--info" {
                 opts.info_count = opts.info_count + 1
@@ -532,31 +640,57 @@ pub fn parse_args(args: [str]) -> Options fails { CliError } {
                     let (val, ni) = take_short_arg(args, i, arg, j, "c")?
                     opts.add_comments.push(val)
                     break ni
+                } else if ch == 0x6Eu8 { // 'n'
+                    let (val, ni) = take_short_arg(args, i, arg, j, "n")?
+                    pending_name = .Some(val)
+                    break ni
                 } else {
                     fail CliError { msg: "unrecognized option '$arg'" }
                 }
             }
             continue(next_i)
         } else if !end_of_opts && arg.starts_with("#") {
-            let spec = parse_frame_spec(arg[1..arg.len()])?
-            add_frame_spec(mut opts, spec)
+            let spec = parse_frame_spec(arg[1..arg.len()].clone())?
+            if active_action == 1 {
+                action_targets.push(spec)
+            } else if active_action == 3 && action_targets.is_empty() {
+                action_targets.push(spec)
+            } else if active_action == 4 && action_inputs.is_empty() {
+                action_targets.push(spec)
+            } else if active_action == 2 || active_action == 3 || active_action == 4 {
+                add_frame_spec_to(mut action_inputs, spec, mut pending_name)
+            } else {
+                add_frame_spec_to(mut opts.inputs, spec, mut pending_name)
+            }
             continue(i + 1)
         } else {
-            // File path, possibly with trailing `#spec` (e.g. `file.gif#0-3`)
+            // File path, possibly with trailing `#spec` (e.g. `file.gif#0-3` or `file.gif#hero`)
             let hash_opt: Option<u64> = try {
                 .Some(arg.find("#")?)
             } catch {
                 std.NotFound => .None,
             }
-            match hash_opt {
+            let new_spec = match hash_opt {
                 .Some(pos) if pos > 0 && !end_of_opts => {
                     let path = arg[0..pos].clone()
-                    let spec = parse_frame_spec(arg[(pos + 1)..arg.len()])?
-                    opts.inputs.push(InputSpec { path, frame_specs: [spec] })
+                    let spec = parse_frame_spec(arg[(pos + 1)..arg.len()].clone())?
+                    let nm = pending_name
+                    pending_name = .None
+                    InputSpec { path, frame_specs: [spec], name: nm }
                 },
                 _ => {
-                    opts.inputs.push(InputSpec { path: arg.clone(), frame_specs: [] })
+                    let nm = pending_name
+                    pending_name = .None
+                    InputSpec { path: arg.clone(), frame_specs: [], name: nm }
                 },
+            }
+            if active_action == 1 {
+                flush_action(mut opts, mut active_action, mut action_targets, mut action_inputs)?
+                opts.inputs.push(new_spec)
+            } else if active_action == 2 || active_action == 3 || active_action == 4 {
+                action_inputs.push(new_spec)
+            } else {
+                opts.inputs.push(new_spec)
             }
             continue(i + 1)
         }
@@ -573,6 +707,13 @@ Mode options (at most one):
   -b, --batch                   Modify input files in place
   -e, --explode                 Write one file per frame (input.000, input.001, ...)
 
+Frame change options:
+      --delete FRAMES           Delete FRAMES from input
+      --insert-before FRAME GIFS  Insert GIFS before FRAME in input
+      --append GIFS             Append GIFS to input
+      --replace FRAMES GIFS     Replace FRAMES with GIFS in input
+      --done                    Finish current frame change action
+
 Options:
   -I, --info                    Print info about input GIFs (-I -I to stderr)
   -o, --output FILE             Write output to FILE (default: stdout)
@@ -588,13 +729,14 @@ Options:
       --no-loopcount            Remove loop count extension
   -c, --comment TEXT            Add a comment before the first frame
       --no-comments             Remove existing comments from inputs
+  -n, --name TEXT               Set next frame's name
       --no-extensions           Remove non-comment extension blocks
       --no-names                Remove frame name extensions
   -h, --help                    Print this message and exit
       --version                 Print version number and exit
 
 Frame selection (after input file):
-  #N, #-N, #A-B, #A-, #-B        Select frames (e.g. a.gif '#0' '#2-4')
+  #N, #-N, #A-B, #A-, #-B, #name Select frames (e.g. a.gif '#0' '#hero')
 "
 }
 
@@ -697,4 +839,50 @@ test "parse_disposal, parse_position, parse_logical_screen, parse_color" {
     assert (parse_color("#123456")?) == .Rgb { r: 0x12u8, g: 0x34u8, b: 0x56u8 }
     assert (try parse_color("#1234")).is_err()
     assert (try parse_color("256")).is_err()
+}
+
+test "parse_frame_spec names and actions" {
+    assert (parse_frame_spec("hero")?) == .Name("hero")
+    assert (parse_frame_spec("frame-1")?) == .Name("frame-1")
+    assert (parse_frame_spec("0foo")?) == .Name("0foo")
+
+    let opts = parse_args([
+        "-n", "start", "a.gif", "#0",
+        "--delete", "#hero", "#1",
+        "--append", "-n", "end", "b.gif", "#0",
+        "--insert-before", "#0", "c.gif",
+        "--replace", "#1-2", "d.gif",
+        "--done",
+    ])?
+    assert opts.inputs.len() == 1
+    assert opts.inputs[0].name == .Some("start")
+    assert opts.actions.len() == 4
+    match opts.actions[0] {
+        .Delete(ts) => assert ts.len() == 2,
+        _ => assert false,
+    }
+    match opts.actions[1] {
+        .Append(ins) => {
+            assert ins.len() == 1
+            assert ins[0].name == .Some("end")
+        },
+        _ => assert false,
+    }
+    match opts.actions[2] {
+        .InsertBefore { target, inputs } => {
+            assert target == .Index(0)
+            assert inputs.len() == 1
+        },
+        _ => assert false,
+    }
+    match opts.actions[3] {
+        .Replace { targets, inputs } => {
+            assert targets.len() == 1
+            assert inputs.len() == 1
+        },
+        _ => assert false,
+    }
+
+    assert (try parse_args(["a.gif", "--delete"])).is_err()
+    assert (try parse_args(["a.gif", "--replace", "#0"])).is_err()
 }
