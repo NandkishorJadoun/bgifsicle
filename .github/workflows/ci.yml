@@ -35,7 +35,7 @@ jobs:
         run: |
           mkdir -p "$HOME/.blood"
           url="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
-          curl -fsSL "$url" | tar -xz -C "$HOME/.blood" --strip-components=1
+          curl -fsSL "$url" | tar -xz -C "$HOME/.blood"
 
       - name: Add Blood to PATH
         run: echo "$HOME/.blood" >> "$GITHUB_PATH"
