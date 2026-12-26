@@ -1,17 +1,19 @@
 namespace bgifsicle.gif
 
-/// Reusable scratch buffers for `lzw_decode_reuse` to avoid per-frame allocations.
+/// Reusable scratch buffers for `lzw_decode_reuse` and `lzw_decode_raw_into`.
+/// Uses `code_len` to write decoded strings directly backwards into the output buffer,
+/// completely eliminating the intermediate LZW stack copy.
 pub struct LzwDecodeScratch {
     pub prefix: Vec<i32>
     pub suffix: Vec<u8>
-    pub stack: Vec<u8>
+    pub code_len: Vec<u16>
 }
 
 pub fn LzwDecodeScratch.new() -> LzwDecodeScratch {
     LzwDecodeScratch {
         prefix: Vec.filled<i32>(4096u64, -1i32),
         suffix: Vec.filled<u8>(4096u64, 0u8),
-        stack: Vec.with_capacity<u8>(4096u64),
+        code_len: Vec.filled<u16>(4096u64, 1u16),
     }
 }
 
@@ -43,6 +45,182 @@ priv fn next_encode_gen(mut scratch: LzwEncodeScratch) -> u32 {
     scratch.gen << 20
 }
 
+/// Decodes GIF LZW directly from raw wire sub-blocks (`[len][bytes...]* 0x00`)
+/// into a reusable `out_buf` using `code_len` backwards writes (zero stack copy,
+/// zero `unpack_raw_sub_blocks` copy, zero per-frame output allocation).
+/// Returns the number of decoded pixels written to `out_buf[0..ret]`.
+@overflow(wrap)
+pub fn lzw_decode_raw_into(
+    min_code_size: u8,
+    raw: [u8],
+    expected_pixels: u64,
+    mut scratch: LzwDecodeScratch,
+    mut out_buf: Vec<u8>,
+) -> u64 fails { GifError } {
+    if min_code_size < 2 || min_code_size > 8 {
+        fail .InvalidLzwCodeSize { size: min_code_size }
+    }
+    if expected_pixels == 0 {
+        return 0u64
+    }
+    if out_buf.len() < expected_pixels {
+        out_buf = Vec.filled<u8>(expected_pixels, 0u8)
+    }
+
+    let clear_code: u64 = 1u64 << min_code_size.to_u64()
+    let end_code: u64 = clear_code + 1
+    let max_table: u64 = 4096
+
+    for i in 0..clear_code {
+        scratch.prefix[i] = -1i32
+        scratch.suffix[i] = i.to_u8()
+        scratch.code_len[i] = 1u16
+    }
+
+    let raw_pos: u64 = 0
+    let raw_len: u64 = raw.len()
+    let block_rem: u64 = 0
+    let bit_buf: u64 = 0
+    let bit_count: u64 = 0
+
+    let code_size: u64 = min_code_size.to_u64() + 1
+    let next_code: u64 = end_code + 1
+    let prev_code: i64 = -1i64
+    let first_byte: u8 = 0u8
+    let out_pos: u64 = 0
+
+    loop {
+        if out_pos >= expected_pixels {
+            break
+        }
+        while bit_count < code_size {
+            if block_rem == 0 {
+                if raw_pos >= raw_len {
+                    if out_pos > 0 {
+                        return out_pos
+                    }
+                    fail .InvalidLzwData
+                }
+                let blen = raw[raw_pos].to_u64()
+                raw_pos = raw_pos + 1
+                if blen == 0 {
+                    if out_pos > 0 {
+                        return out_pos
+                    }
+                    fail .InvalidLzwData
+                }
+                if raw_pos + blen > raw_len {
+                    fail .UnexpectedEof
+                }
+                block_rem = blen
+            }
+            bit_buf = bit_buf | (raw[raw_pos].to_u64() << bit_count)
+            bit_count = bit_count + 8
+            raw_pos = raw_pos + 1
+            block_rem = block_rem - 1
+        }
+        let mask: u64 = (1u64 << code_size) - 1
+        let code: u64 = bit_buf & mask
+        bit_buf = bit_buf >> code_size
+        bit_count = bit_count - code_size
+
+        if code == clear_code {
+            code_size = min_code_size.to_u64() + 1
+            next_code = end_code + 1
+            prev_code = -1i64
+            continue
+        }
+        if code == end_code {
+            break
+        }
+
+        if prev_code < 0 {
+            if code >= clear_code {
+                fail .InvalidLzwData
+            }
+            let b = code.to_u8()
+            out_buf[out_pos] = b
+            out_pos = out_pos + 1
+            prev_code = code.to_i64()
+            first_byte = b
+            continue
+        }
+
+        if code < clear_code {
+            let b = code.to_u8()
+            out_buf[out_pos] = b
+            out_pos = out_pos + 1
+            first_byte = b
+            if next_code < max_table {
+                scratch.prefix[next_code] = prev_code.to_i32()
+                scratch.suffix[next_code] = b
+                scratch.code_len[next_code] = scratch.code_len[prev_code.to_u64()] + 1u16
+                next_code = next_code + 1
+                if next_code == (1u64 << code_size) && code_size < 12 {
+                    code_size = code_size + 1
+                }
+            }
+            prev_code = code.to_i64()
+            continue
+        }
+
+        if code > next_code || code >= max_table {
+            fail .InvalidLzwData
+        }
+
+        let in_table = code < next_code
+        let clen: u64 = if in_table {
+            scratch.code_len[code].to_u64()
+        } else {
+            scratch.code_len[prev_code.to_u64()].to_u64() + 1u64
+        }
+
+        let write_end = out_pos + clen
+        let cur_end = if write_end <= expected_pixels { write_end } else { expected_pixels }
+        let wpos = write_end
+        let cur: u64 = if in_table {
+            code
+        } else {
+            wpos = wpos - 1
+            if wpos < expected_pixels {
+                out_buf[wpos] = first_byte
+            }
+            prev_code.to_u64()
+        }
+
+        loop (c: u64 = cur) {
+            if c >= max_table {
+                fail .InvalidLzwData
+            }
+            let sb = scratch.suffix[c]
+            wpos = wpos - 1
+            if wpos < expected_pixels {
+                out_buf[wpos] = sb
+            }
+            let p = scratch.prefix[c]
+            if p < 0 {
+                first_byte = sb
+                break
+            }
+            continue(p.to_u64())
+        }
+        out_pos = cur_end
+
+        if next_code < max_table {
+            scratch.prefix[next_code] = prev_code.to_i32()
+            scratch.suffix[next_code] = first_byte
+            scratch.code_len[next_code] = scratch.code_len[prev_code.to_u64()] + 1u16
+            next_code = next_code + 1
+            if next_code == (1u64 << code_size) && code_size < 12 {
+                code_size = code_size + 1
+            }
+        }
+        prev_code = code.to_i64()
+    }
+
+    out_pos
+}
+
 /// Decodes GIF LZW compressed image data (LSB-first bit stream) reusing scratch buffers.
 @overflow(wrap)
 pub fn lzw_decode_reuse(
@@ -61,11 +239,12 @@ pub fn lzw_decode_reuse(
     for i in 0..clear_code {
         scratch.prefix[i] = -1i32
         scratch.suffix[i] = i.to_u8()
+        scratch.code_len[i] = 1u16
     }
 
-    let out = std.bytes.Bytes.with_capacity(if expected_pixels > 0 { expected_pixels } else { 256 })
+    let cap = if expected_pixels > 0 { expected_pixels } else { 256 }
+    let out_buf: Vec<u8> = Vec.filled<u8>(cap, 0u8)
 
-    // Bit reader state
     let byte_pos: u64 = 0
     let bit_buf: u64 = 0
     let bit_count: u64 = 0
@@ -75,15 +254,17 @@ pub fn lzw_decode_reuse(
     let prev_code: i64 = -1i64
     let first_byte: u8 = 0u8
     let comp_len = compressed.len()
+    let out_pos: u64 = 0
 
     loop {
-        if expected_pixels > 0 && out.len() >= expected_pixels {
+        if expected_pixels > 0 && out_pos >= expected_pixels {
             break
         }
         while bit_count < code_size {
             if byte_pos >= comp_len {
-                if out.len() > 0 && (expected_pixels == 0 || out.len() >= expected_pixels) {
-                    return out.into_vec()
+                if out_pos > 0 && (expected_pixels == 0 || out_pos >= expected_pixels) {
+                    out_buf.truncate(out_pos)
+                    return out_buf
                 }
                 fail .InvalidLzwData
             }
@@ -110,24 +291,33 @@ pub fn lzw_decode_reuse(
             if code >= clear_code {
                 fail .InvalidLzwData
             }
-            let b = scratch.suffix[code]
-            out.push_byte(b)
+            let b = code.to_u8()
+            if out_pos >= out_buf.len() { out_buf.push(b) } else { out_buf[out_pos] = b }
+            out_pos = out_pos + 1
             prev_code = code.to_i64()
             first_byte = b
             continue
         }
 
-        let in_table = code < next_code
         if code > next_code || code >= max_table {
             fail .InvalidLzwData
         }
 
-        scratch.stack.clear()
+        let in_table = code < next_code
+        let clen: u64 = if in_table {
+            scratch.code_len[code].to_u64()
+        } else {
+            scratch.code_len[prev_code.to_u64()].to_u64() + 1u64
+        }
+        while out_pos + clen > out_buf.len() {
+            out_buf.push(0u8)
+        }
+        let wpos = out_pos + clen
         let cur: u64 = if in_table {
             code
         } else {
-            // KwKwK special case
-            scratch.stack.push(first_byte)
+            wpos = wpos - 1
+            out_buf[wpos] = first_byte
             prev_code.to_u64()
         }
 
@@ -136,7 +326,8 @@ pub fn lzw_decode_reuse(
                 fail .InvalidLzwData
             }
             let sb = scratch.suffix[c]
-            scratch.stack.push(sb)
+            wpos = wpos - 1
+            out_buf[wpos] = sb
             let p = scratch.prefix[c]
             if p < 0 {
                 first_byte = sb
@@ -144,21 +335,12 @@ pub fn lzw_decode_reuse(
             }
             continue(p.to_u64())
         }
+        out_pos = out_pos + clen
 
-        // Emit stack in reverse order
-        loop (si: u64 = scratch.stack.len()) {
-            if si == 0 {
-                break
-            }
-            let idx = si - 1
-            out.push_byte(scratch.stack[idx])
-            continue(idx)
-        }
-
-        // Add new dictionary entry if table is not full
         if next_code < max_table {
             scratch.prefix[next_code] = prev_code.to_i32()
             scratch.suffix[next_code] = first_byte
+            scratch.code_len[next_code] = scratch.code_len[prev_code.to_u64()] + 1u16
             next_code = next_code + 1
             if next_code == (1u64 << code_size) && code_size < 12 {
                 code_size = code_size + 1
@@ -167,7 +349,8 @@ pub fn lzw_decode_reuse(
         prev_code = code.to_i64()
     }
 
-    out.into_vec()
+    out_buf.truncate(out_pos)
+    out_buf
 }
 
 /// Decodes GIF LZW compressed image data (LSB-first bit stream).
@@ -306,7 +489,8 @@ pub fn lzw_encode_reuse(
 }
 
 /// Encodes pixel indices directly into contiguous GIF wire sub-blocks
-/// (`[len][up to 255 bytes]... 0x00`) reusing `scratch` with zero intermediate copy.
+/// (`[len][up to 255 bytes]... 0x00`) reusing `scratch` with zero intermediate
+/// `Vec<u8>` or chunk-buffer allocations (patches each sub-block length byte in place).
 @overflow(wrap)
 pub fn lzw_encode_sub_blocks_reuse(
     min_code_size: u8,
@@ -323,10 +507,11 @@ pub fn lzw_encode_sub_blocks_reuse(
 
     let gen_tag: u32 = next_encode_gen(mut scratch)
     let plen = pixels.len()
-    let est = if plen > 16 { plen + (plen / 255) + 8 } else { 24 }
+    let est = if plen > 1024 { (plen / 2) + 64 } else if plen > 16 { plen + 16 } else { 24 }
     let out = std.bytes.Bytes.with_capacity(est)
-    let chunk: Vec<u8> = Vec.filled<u8>(255u64, 0u8)
+    let len_pos: u64 = 0u64
     let chunk_len: u64 = 0u64
+    out.push_byte(0u8) // placeholder length byte for first sub-block
 
     let bit_buf: u64 = 0
     let bit_count: u64 = 0
@@ -337,11 +522,13 @@ pub fn lzw_encode_sub_blocks_reuse(
     bit_buf = bit_buf | (clear_code << bit_count)
     bit_count = bit_count + code_size
     while bit_count >= 8 {
-        chunk[chunk_len] = (bit_buf & 0xFFu64).to_u8()
+        out.push_byte((bit_buf & 0xFFu64).to_u8())
         chunk_len = chunk_len + 1
         if chunk_len == 255 {
-            out.push_byte(255u8)
-            out.push_bytes(chunk.view_of())
+            let hdr = out.slice_mut(len_pos, len_pos + 1)
+            hdr[0] = 255u8
+            len_pos = out.len()
+            out.push_byte(0u8)
             chunk_len = 0
         }
         bit_buf = bit_buf >> 8
@@ -352,21 +539,23 @@ pub fn lzw_encode_sub_blocks_reuse(
         bit_buf = bit_buf | (end_code << bit_count)
         bit_count = bit_count + code_size
         while bit_count > 0 {
-            chunk[chunk_len] = (bit_buf & 0xFFu64).to_u8()
+            out.push_byte((bit_buf & 0xFFu64).to_u8())
             chunk_len = chunk_len + 1
             if chunk_len == 255 {
-                out.push_byte(255u8)
-                out.push_bytes(chunk.view_of())
+                let hdr = out.slice_mut(len_pos, len_pos + 1)
+                hdr[0] = 255u8
+                len_pos = out.len()
+                out.push_byte(0u8)
                 chunk_len = 0
             }
             bit_buf = bit_buf >> 8
             bit_count = if bit_count >= 8 { bit_count - 8 } else { 0 }
         }
         if chunk_len > 0 {
-            out.push_byte(chunk_len.to_u8())
-            out.push_bytes(chunk.view_of()[0..chunk_len])
+            let hdr = out.slice_mut(len_pos, len_pos + 1)
+            hdr[0] = chunk_len.to_u8()
+            out.push_byte(0u8)
         }
-        out.push_byte(0u8)
         return out.into_vec()
     }
 
@@ -394,11 +583,13 @@ pub fn lzw_encode_sub_blocks_reuse(
             bit_buf = bit_buf | (ent << bit_count)
             bit_count = bit_count + code_size
             while bit_count >= 8 {
-                chunk[chunk_len] = (bit_buf & 0xFFu64).to_u8()
+                out.push_byte((bit_buf & 0xFFu64).to_u8())
                 chunk_len = chunk_len + 1
                 if chunk_len == 255 {
-                    out.push_byte(255u8)
-                    out.push_bytes(chunk.view_of())
+                    let hdr = out.slice_mut(len_pos, len_pos + 1)
+                hdr[0] = 255u8
+                    len_pos = out.len()
+                    out.push_byte(0u8)
                     chunk_len = 0
                 }
                 bit_buf = bit_buf >> 8
@@ -416,11 +607,13 @@ pub fn lzw_encode_sub_blocks_reuse(
                 bit_buf = bit_buf | (clear_code << bit_count)
                 bit_count = bit_count + code_size
                 while bit_count >= 8 {
-                    chunk[chunk_len] = (bit_buf & 0xFFu64).to_u8()
+                    out.push_byte((bit_buf & 0xFFu64).to_u8())
                     chunk_len = chunk_len + 1
                     if chunk_len == 255 {
-                        out.push_byte(255u8)
-                        out.push_bytes(chunk.view_of())
+                        let hdr = out.slice_mut(len_pos, len_pos + 1)
+                hdr[0] = 255u8
+                        len_pos = out.len()
+                        out.push_byte(0u8)
                         chunk_len = 0
                     }
                     bit_buf = bit_buf >> 8
@@ -439,11 +632,13 @@ pub fn lzw_encode_sub_blocks_reuse(
     bit_buf = bit_buf | (ent << bit_count)
     bit_count = bit_count + code_size
     while bit_count >= 8 {
-        chunk[chunk_len] = (bit_buf & 0xFFu64).to_u8()
+        out.push_byte((bit_buf & 0xFFu64).to_u8())
         chunk_len = chunk_len + 1
         if chunk_len == 255 {
-            out.push_byte(255u8)
-            out.push_bytes(chunk.view_of())
+            let hdr = out.slice_mut(len_pos, len_pos + 1)
+            hdr[0] = 255u8
+            len_pos = out.len()
+            out.push_byte(0u8)
             chunk_len = 0
         }
         bit_buf = bit_buf >> 8
@@ -454,11 +649,13 @@ pub fn lzw_encode_sub_blocks_reuse(
     bit_buf = bit_buf | (end_code << bit_count)
     bit_count = bit_count + code_size
     while bit_count > 0 {
-        chunk[chunk_len] = (bit_buf & 0xFFu64).to_u8()
+        out.push_byte((bit_buf & 0xFFu64).to_u8())
         chunk_len = chunk_len + 1
         if chunk_len == 255 {
-            out.push_byte(255u8)
-            out.push_bytes(chunk.view_of())
+            let hdr = out.slice_mut(len_pos, len_pos + 1)
+            hdr[0] = 255u8
+            len_pos = out.len()
+            out.push_byte(0u8)
             chunk_len = 0
         }
         bit_buf = bit_buf >> 8
@@ -466,10 +663,10 @@ pub fn lzw_encode_sub_blocks_reuse(
     }
 
     if chunk_len > 0 {
-        out.push_byte(chunk_len.to_u8())
-        out.push_bytes(chunk.view_of()[0..chunk_len])
+        let hdr = out.slice_mut(len_pos, len_pos + 1)
+        hdr[0] = chunk_len.to_u8()
+        out.push_byte(0u8)
     }
-    out.push_byte(0u8)
     out.into_vec()
 }
 

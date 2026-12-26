@@ -1081,9 +1081,147 @@ priv fn pack_u16_canvas_to_u8(
     }
 }
 
-/// Fast-path unoptimize for single-GCT GIFs using `u16` index canvases and zero RGB hashing.
-/// Returns `Ok(None)` if a frame requires > 255 opaque colors + transparency (caller falls back to RGBA).
+priv fn all_frames_nodisp(gif: GifFile) -> bool {
+    for f in gif.frames {
+        let disp: u8 = match f.gce { .Some(g) => g.disposal, .None => 0u8 }
+        if disp > 1u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn all_frames_opaque_nodisp(gif: GifFile) -> bool {
+    for f in gif.frames {
+        if f.gce is .Some(g) {
+            if g.disposal > 1u8 || g.transparent_index.is_some() {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Fast-path unoptimize for single-GCT GIFs using zero-copy passthrough for
+/// already-full-screen non-interlaced frames and a single `u8` canvas for opaque animations.
 priv fn unoptimize_gif_indexed(gif: GifFile) -> Option<GifFile> fails { GifError } {
+    let gct = match gif.screen.global_color_table {
+        .Some(ct) => ct,
+        .None => return .None,
+    }
+    let gct_len = gct.len()
+    let gct_min_cs = min_code_size_for_colors(gct_len)
+    let sw = gif.screen.width.to_u64()
+    let sh = gif.screen.height.to_u64()
+    let canvas_len = sw * sh
+
+    // Ultra-fast path: single-GCT, all frames opaque & disposal <= 1 -> single u8 canvas, zero cloning!
+    // Full-screen non-interlaced frames pass raw_sub_blocks straight through without LZW decode/encode.
+    if all_frames_opaque_nodisp(gif) {
+        let canvas_u8: Vec<u8> = Vec.filled<u8>(canvas_len, 0u8)
+        let initialized = false
+        let dec_scratch = LzwDecodeScratch.new()
+        let enc_scratch = LzwEncodeScratch.new()
+        let out_frames: Vec<Frame> = Vec.with_capacity<Frame>(gif.frames.len())
+        for frame in gif.frames {
+            let gce = frame.gce
+            let user_input: bool = match gce { .Some(g) => g.user_input, .None => false }
+            let delay_cs: u16 = match gce { .Some(g) => g.delay_cs, .None => 0u16 }
+            let is_full = frame.left == 0u16 && frame.top == 0u16 && frame.width == gif.screen.width && frame.height == gif.screen.height
+            let gce_opt: Option<GraphicControlExt> = if delay_cs == 0 && !user_input {
+                .None
+            } else {
+                .Some(GraphicControlExt { disposal: 0u8, user_input, transparent_index: .None, delay_cs })
+            }
+            if is_full && !frame.interlaced {
+                let raw_b = std.bytes.Bytes.with_capacity(frame.image_data.raw_sub_blocks.len())
+                raw_b.push_bytes(frame.image_data.raw_sub_blocks)
+                out_frames.push(Frame {
+                    left: 0u16,
+                    top: 0u16,
+                    width: gif.screen.width,
+                    height: gif.screen.height,
+                    interlaced: false,
+                    sorted: false,
+                    local_color_table: .None,
+                    gce: gce_opt,
+                    leading_extensions: clone_exts(frame.leading_extensions.view_of()),
+                    image_data: ImageData {
+                        lzw_min_code_size: frame.image_data.lzw_min_code_size,
+                        raw_sub_blocks: raw_b.into_vec(),
+                    },
+                })
+                initialized = false
+                continue
+            }
+            if !initialized {
+                // Need previous full frame pixels in canvas_u8 before drawing a sub-rect
+                if !out_frames.is_empty() {
+                    let prev_f = out_frames[out_frames.len() - 1]
+                    let prev_idx = decode_frame_indices_reuse(prev_f, mut dec_scratch)?
+                    let copy_n = if prev_idx.len() < canvas_len { prev_idx.len() } else { canvas_len }
+                    for ci in 0..copy_n {
+                        canvas_u8[ci] = prev_idx[ci]
+                    }
+                    initialized = true
+                } else {
+                    // First frame is a sub-rect over transparent canvas -> fall through to u16 path
+                    return unoptimize_gif_indexed_u16(gif)?
+                }
+            }
+            let indices = decode_frame_indices_reuse(frame, mut dec_scratch)?
+            let fl = frame.left.to_u64()
+            let ft = frame.top.to_u64()
+            let fw = frame.width.to_u64()
+            let fh = frame.height.to_u64()
+            let y1 = if ft + fh < sh { ft + fh } else { sh }
+            let x1 = if fl + fw < sw { fl + fw } else { sw }
+            let y = ft
+            while y < y1 {
+                let srow = (y - ft) * fw
+                let drow = y * sw
+                let x = fl
+                while x < x1 {
+                    canvas_u8[drow + x] = indices[srow + (x - fl)]
+                    x = x + 1
+                }
+                y = y + 1
+            }
+            let raw_sub = lzw_encode_sub_blocks_reuse(gct_min_cs, canvas_u8.view_of(), mut enc_scratch)?
+            out_frames.push(Frame {
+                left: 0u16,
+                top: 0u16,
+                width: gif.screen.width,
+                height: gif.screen.height,
+                interlaced: false,
+                sorted: false,
+                local_color_table: .None,
+                gce: gce_opt,
+                leading_extensions: clone_exts(frame.leading_extensions.view_of()),
+                image_data: ImageData { lzw_min_code_size: gct_min_cs, raw_sub_blocks: raw_sub },
+            })
+        }
+        return .Some(GifFile {
+            version: gif.version,
+            screen: ScreenDescriptor {
+                width: gif.screen.width,
+                height: gif.screen.height,
+                color_resolution: gif.screen.color_resolution,
+                sorted: gif.screen.sorted,
+                bg_color_index: gif.screen.bg_color_index,
+                pixel_aspect_ratio: gif.screen.pixel_aspect_ratio,
+                global_color_table: .Some(clone_ct(gct)),
+            },
+            loop_count: gif.loop_count,
+            frames: out_frames,
+            trailing_extensions: clone_exts(gif.trailing_extensions.view_of()),
+        })
+    }
+
+    unoptimize_gif_indexed_u16(gif)?
+}
+
+priv fn unoptimize_gif_indexed_u16(gif: GifFile) -> Option<GifFile> fails { GifError } {
     let gct = match gif.screen.global_color_table {
         .Some(ct) => ct,
         .None => return .None,
@@ -1189,9 +1327,559 @@ priv fn unoptimize_gif_indexed(gif: GifFile) -> Option<GifFile> fails { GifError
     })
 }
 
+/// Remaps global color table across all already-cropped single-GCT frames.
+/// When `full_compact` is false, trims only unused trailing entries (for `-O2`).
+/// When `full_compact` is true, drops all unused interior+trailing entries (for `-O3`).
+priv fn compact_global_gct_if_smaller(mut gif: GifFile, used: [bool], full_compact: bool) fails { GifError } {
+    let gct = match gif.screen.global_color_table {
+        .Some(ct) => ct,
+        .None => return,
+    }
+    let n = gct.len()
+    if n <= 2 {
+        return
+    }
+    for f in gif.frames {
+        if f.local_color_table.is_some() {
+            return
+        }
+    }
+
+    let remap: Vec<u8> = Vec.filled<u8>(n, 0u8)
+    let new_colors: Vec<Rgb> = []
+    if full_compact {
+        for i in 0..n {
+            if used[i] {
+                remap[i] = new_colors.len().to_u8()
+                new_colors.push(gct.colors[i])
+            }
+        }
+    } else {
+        let max_used: u64 = 0u64
+        for i in 0..n {
+            if used[i] {
+                max_used = i
+            }
+        }
+        let target = loop (cap: u64 = 2u64) {
+            if cap >= max_used + 1 || cap >= 256 {
+                break cap
+            }
+            continue(cap * 2)
+        }
+        if target >= n {
+            return
+        }
+        for i in 0..target {
+            remap[i] = i.to_u8()
+            new_colors.push(gct.colors[i])
+        }
+    }
+    while new_colors.len() < 2 {
+        new_colors.push(Rgb { r: 0u8, g: 0u8, b: 0u8 })
+    }
+    let old_bits = gct.size_bits()
+    let new_ct = ColorTable { colors: new_colors }
+    let new_bits = new_ct.size_bits()
+    if new_bits >= old_bits {
+        return
+    }
+    let new_min_cs = min_code_size_for_colors(new_ct.len())
+    let dec_scratch = LzwDecodeScratch.new()
+    let enc_scratch = LzwEncodeScratch.new()
+    let dec_out: Vec<u8> = Vec.filled<u8>(gif.screen.width.to_u64() * gif.screen.height.to_u64(), 0u8)
+    let remapped_frames: Vec<Frame> = Vec.with_capacity<Frame>(gif.frames.len())
+    for f in gif.frames {
+        let total = f.width.to_u64() * f.height.to_u64()
+        let decoded_n = lzw_decode_raw_into(f.image_data.lzw_min_code_size, f.image_data.raw_sub_blocks.view_of(), total, mut dec_scratch, mut dec_out)?
+        if decoded_n < total {
+            for z in decoded_n..total { dec_out[z] = 0u8 }
+        }
+        if full_compact {
+            for k in 0..total {
+                let bu = dec_out[k].to_u64()
+                if bu < n {
+                    dec_out[k] = remap[bu]
+                }
+            }
+        }
+        let new_sub = lzw_encode_sub_blocks_reuse(new_min_cs, dec_out.view_of()[0..total], mut enc_scratch)?
+        let new_gce: Option<GraphicControlExt> = match f.gce {
+            .Some(g) => {
+                let new_ti: Option<u8> = match g.transparent_index {
+                    .Some(ti) => {
+                        let tu = ti.to_u64()
+                        if tu < n { .Some(remap[tu]) } else { .None }
+                    },
+                    .None => .None,
+                }
+                .Some(GraphicControlExt {
+                    disposal: g.disposal,
+                    user_input: g.user_input,
+                    transparent_index: new_ti,
+                    delay_cs: g.delay_cs,
+                })
+            },
+            .None => .None,
+        }
+        remapped_frames.push(Frame {
+            left: f.left,
+            top: f.top,
+            width: f.width,
+            height: f.height,
+            interlaced: false,
+            sorted: false,
+            local_color_table: .None,
+            gce: new_gce,
+            leading_extensions: clone_exts(f.leading_extensions.view_of()),
+            image_data: ImageData { lzw_min_code_size: new_min_cs, raw_sub_blocks: new_sub },
+        })
+    }
+    if full_compact {
+        let bg = gif.screen.bg_color_index.to_u64()
+        gif.screen.bg_color_index = if bg < n && used[bg] { remap[bg] } else { 0u8 }
+    } else if gif.screen.bg_color_index.to_u64() >= new_ct.len() {
+        gif.screen.bg_color_index = 0u8
+    }
+    gif.screen.global_color_table = .Some(new_ct)
+    gif.frames = remapped_frames
+}
+
+/// Zero-copy single-canvas optimizer for single-GCT animations where every frame
+/// has `disposal <= 1` (`none`/`asis`). Diffs strictly inside each frame's own
+/// `(left, top, width, height)` rect before updating `canvas` in place — zero
+/// full-canvas clones and zero full-screen diff scans.
+@overflow(wrap)
+priv fn optimize_gif_indexed_nodisp(gif: GifFile, level: u8, keep_empty: bool) -> Option<GifFile> fails { GifError } {
+    let gct = match gif.screen.global_color_table {
+        .Some(ct) => ct,
+        .None => return .None,
+    }
+    let gct_len = gct.len()
+    let gct_min_cs = min_code_size_for_colors(gct_len)
+    let sw = gif.screen.width.to_u64()
+    let sh = gif.screen.height.to_u64()
+    let canvas_len = sw * sh
+
+    let canvas: Vec<u16> = Vec.filled<u16>(canvas_len, TRANS_U16)
+    let raw_u8: Vec<u8> = Vec.with_capacity<u8>(canvas_len)
+    let mask_u8: Vec<u8> = Vec.with_capacity<u8>(if level >= 2 { canvas_len } else { 0u64 })
+    let mask_pos: Vec<u32> = Vec.with_capacity<u32>(if level >= 2 { canvas_len } else { 0u64 })
+    let used_in_rect: Vec<bool> = Vec.filled<bool>(gct_len, false)
+    let used_in_mask: Vec<bool> = Vec.filled<bool>(gct_len, false)
+    let global_used: Vec<bool> = Vec.filled<bool>(gct_len, false)
+    let dec_out: Vec<u8> = Vec.filled<u8>(canvas_len, 0u8)
+    let dec_scratch = LzwDecodeScratch.new()
+    let enc_scratch = LzwEncodeScratch.new()
+    let out_frames: Vec<Frame> = Vec.with_capacity<Frame>(gif.frames.len())
+
+    for frame in gif.frames {
+        let gce = frame.gce
+        let user_input: bool = match gce { .Some(g) => g.user_input, .None => false }
+        let trans_idx: Option<u8> = match gce { .Some(g) => g.transparent_index, .None => .None }
+        let delay_cs: u16 = match gce { .Some(g) => g.delay_cs, .None => 0u16 }
+
+        let fl = frame.left.to_u64()
+        let ft = frame.top.to_u64()
+        let fw = frame.width.to_u64()
+        let fh = frame.height.to_u64()
+        let total_px = fw * fh
+        let interlaced_buf: Vec<u8> = if frame.interlaced {
+            decode_frame_indices_reuse(frame, mut dec_scratch)?
+        } else {
+            if total_px > dec_out.len() {
+                dec_out = Vec.filled<u8>(total_px, 0u8)
+            }
+            let decoded_n = lzw_decode_raw_into(frame.image_data.lzw_min_code_size, frame.image_data.raw_sub_blocks.view_of(), total_px, mut dec_scratch, mut dec_out)?
+            if decoded_n < total_px {
+                for z in decoded_n..total_px { dec_out[z] = 0u8 }
+            }
+            []
+        }
+        let indices: [u8] = if frame.interlaced {
+            interlaced_buf.view_of()
+        } else {
+            dec_out.view_of()[0..total_px]
+        }
+
+        // Clip frame rect to screen bounds
+        let y1 = if ft + fh < sh { ft + fh } else { sh }
+        let x1 = if fl + fw < sw { fl + fw } else { sw }
+
+        // Compute diff bbox strictly inside (fl..x1, ft..y1) BEFORE mutating canvas!
+        let min_x: u64 = x1
+        let max_x: u64 = fl
+        let min_y: u64 = y1
+        let max_y: u64 = ft
+        let found = false
+        let y = ft
+        while y < y1 {
+            let srow = (y - ft) * fw
+            let drow = y * sw
+            let x = fl
+            while x < x1 {
+                let sidx = indices[srow + (x - fl)]
+                let is_t = match trans_idx { .Some(ti) => sidx == ti, .None => false }
+                if !is_t && canvas[drow + x] != sidx.to_u16() {
+                    if !found {
+                        min_x = x
+                        max_x = x
+                        min_y = y
+                        max_y = y
+                        found = true
+                    } else {
+                        if x < min_x { min_x = x }
+                        if x > max_x { max_x = x }
+                        if y > max_y { max_y = y }
+                    }
+                }
+                x = x + 1
+            }
+            y = y + 1
+        }
+
+        if !found {
+            let can_merge = if !keep_empty && !out_frames.is_empty() && frame.leading_extensions.is_empty() {
+                let li = out_frames.len() - 1
+                let prev_delay = match out_frames[li].gce { .Some(pg) => pg.delay_cs, .None => 0u16 }
+                let prev_ui = match out_frames[li].gce { .Some(pg) => pg.user_input, .None => false }
+                prev_ui == user_input && (prev_delay.to_u64() + delay_cs.to_u64() <= 65535u64)
+            } else {
+                false
+            }
+            if can_merge {
+                let li = out_frames.len() - 1
+                if delay_cs > 0 || out_frames[li].gce.is_some() {
+                    let lgce = out_frames[li].gce ?? GraphicControlExt {
+                        disposal: 1u8,
+                        user_input: false,
+                        transparent_index: .None,
+                        delay_cs: 0u16,
+                    }
+                    out_frames[li].gce = .Some(GraphicControlExt {
+                        disposal: lgce.disposal,
+                        user_input: lgce.user_input,
+                        transparent_index: lgce.transparent_index,
+                        delay_cs: (lgce.delay_cs.to_u64() + delay_cs.to_u64()).to_u16(),
+                    })
+                }
+            } else if sw == 0 || sh == 0 {
+                let raw_sub = lzw_encode_sub_blocks_reuse(gct_min_cs, [], mut enc_scratch)?
+                out_frames.push(Frame {
+                    left: 0u16, top: 0u16, width: 0u16, height: 0u16,
+                    interlaced: false, sorted: false, local_color_table: .None,
+                    gce: .Some(GraphicControlExt { disposal: 1u8, user_input, transparent_index: .None, delay_cs }),
+                    leading_extensions: clone_exts(frame.leading_extensions.view_of()),
+                    image_data: ImageData { lzw_min_code_size: gct_min_cs, raw_sub_blocks: raw_sub },
+                })
+            } else {
+                let c0 = canvas[0]
+                let (p0, ti0): (u8, Option<u8>) = if c0 == TRANS_U16 { (0u8, .Some(0u8)) } else { (c0.to_u8(), .None) }
+                if ti0.is_some() {
+                    global_used[0] = true
+                } else {
+                    let pu = p0.to_u64()
+                    if pu < gct_len { global_used[pu] = true }
+                }
+                let one: [u8; 1] = [p0]
+                let raw_sub = lzw_encode_sub_blocks_reuse(gct_min_cs, one, mut enc_scratch)?
+                out_frames.push(Frame {
+                    left: 0u16, top: 0u16, width: 1u16, height: 1u16,
+                    interlaced: false, sorted: false, local_color_table: .None,
+                    gce: .Some(GraphicControlExt { disposal: 1u8, user_input, transparent_index: ti0, delay_cs }),
+                    leading_extensions: clone_exts(frame.leading_extensions.view_of()),
+                    image_data: ImageData { lzw_min_code_size: gct_min_cs, raw_sub_blocks: raw_sub },
+                })
+            }
+            continue
+        }
+
+        let bw = max_x - min_x + 1
+        let bh = max_y - min_y + 1
+        let rect_len = bw * bh
+
+        // Extract raw_u8 (and mask_u8 + mask_pos for -O2/-O3) while updating canvas in place.
+        raw_u8.clear()
+        raw_u8.reserve(rect_len)
+        let has_trans = false
+        let any_masked = false
+        let try_mask = level >= 2
+        if try_mask {
+            mask_u8.clear()
+            mask_u8.reserve(rect_len)
+            mask_pos.clear()
+            for k in 0..gct_len { used_in_mask[k] = false }
+        }
+        let pos_i: u32 = 0u32
+        let ry = min_y
+        while ry <= max_y {
+            let srow = (ry - ft) * fw
+            let drow = ry * sw
+            let rx = min_x
+            while rx <= max_x {
+                let cp = canvas[drow + rx]
+                let in_src = rx >= fl && rx < x1 && ry >= ft && ry < y1
+                let next_v: u16 = if in_src {
+                    let sidx = indices[srow + (rx - fl)]
+                    let is_t = match trans_idx { .Some(ti) => sidx == ti, .None => false }
+                    if is_t { cp } else { sidx.to_u16() }
+                } else {
+                    cp
+                }
+                let unchanged = next_v == cp
+                if unchanged {
+                    any_masked = true
+                }
+                if next_v == TRANS_U16 {
+                    has_trans = true
+                    raw_u8.push(0u8)
+                } else {
+                    raw_u8.push(next_v.to_u8())
+                }
+                if try_mask {
+                    if unchanged || next_v == TRANS_U16 {
+                        mask_u8.push(0u8)
+                        mask_pos.push(pos_i)
+                    } else {
+                        let nb = next_v.to_u8()
+                        mask_u8.push(nb)
+                        let nu = nb.to_u64()
+                        if nu < gct_len { used_in_mask[nu] = true }
+                    }
+                }
+                canvas[drow + rx] = next_v
+                pos_i = pos_i + 1u32
+                rx = rx + 1
+            }
+            ry = ry + 1
+        }
+
+        // If raw_u8 has transparent pixels, find an unused slot in gct
+        let raw_ti: Option<u8> = if has_trans {
+            for k in 0..gct_len { used_in_rect[k] = false }
+            let ry2 = min_y
+            while ry2 <= max_y {
+                let drow = ry2 * sw
+                let rx2 = min_x
+                while rx2 <= max_x {
+                    let v = canvas[drow + rx2]
+                    if v != TRANS_U16 {
+                        let vu = v.to_u64()
+                        if vu < gct_len { used_in_rect[vu] = true }
+                    }
+                    rx2 = rx2 + 1
+                }
+                ry2 = ry2 + 1
+            }
+            let chosen: Option<u8> = match trans_idx {
+                .Some(pt) if pt.to_u64() < gct_len && !used_in_rect[pt.to_u64()] => .Some(pt),
+                _ => loop (k: u64 = 0) {
+                    if k >= gct_len { break .None }
+                    if !used_in_rect[k] { break .Some(k.to_u8()) }
+                    continue(k + 1)
+                },
+            }
+            let ti = match chosen {
+                .Some(t) => t,
+                .None => return .None,
+            }
+            let wi = 0u64
+            let ry3 = min_y
+            while ry3 <= max_y {
+                let drow = ry3 * sw
+                let rx3 = min_x
+                while rx3 <= max_x {
+                    if canvas[drow + rx3] == TRANS_U16 {
+                        raw_u8[wi] = ti
+                    }
+                    wi = wi + 1
+                    rx3 = rx3 + 1
+                }
+                ry3 = ry3 + 1
+            }
+            .Some(ti)
+        } else {
+            .None
+        }
+
+        let best_sub = lzw_encode_sub_blocks_reuse(gct_min_cs, raw_u8.view_of(), mut enc_scratch)?
+        let best_ti = raw_ti
+        let best_lct: Option<ColorTable> = .None
+        let best_min_cs = gct_min_cs
+        let used_mask = false
+
+        // In -O2/-O3, test transparency masking when unchanged pixels exist inside the bbox
+        if level >= 2 && any_masked {
+            let mask_ti_opt: Option<u8> = match trans_idx {
+                .Some(pt) if pt.to_u64() < gct_len && !used_in_mask[pt.to_u64()] => .Some(pt),
+                _ => match raw_ti {
+                    .Some(rt) if rt.to_u64() < gct_len && !used_in_mask[rt.to_u64()] => .Some(rt),
+                    _ => loop (k: u64 = 0) {
+                        if k >= gct_len { break .None }
+                        if !used_in_mask[k] { break .Some(k.to_u8()) }
+                        continue(k + 1)
+                    },
+                },
+            }
+            if mask_ti_opt is .Some(mti) {
+                for mp in mask_pos {
+                    mask_u8[mp.to_u64()] = mti
+                }
+                let mask_sub = lzw_encode_sub_blocks_reuse(gct_min_cs, mask_u8.view_of(), mut enc_scratch)?
+                if mask_sub.len() < best_sub.len() {
+                    best_sub = mask_sub
+                    best_ti = .Some(mti)
+                    used_mask = true
+                }
+            }
+        }
+
+        // Compare against keeping the original non-interlaced frame verbatim (when disposal <= 1,
+        // drawing `frame` onto the previous canvas produces the exact same pixels).
+        let keep_orig = !frame.interlaced && frame.image_data.raw_sub_blocks.len() < best_sub.len()
+        if keep_orig {
+            for b in indices {
+                let bu = b.to_u64()
+                if bu < gct_len { global_used[bu] = true }
+            }
+            if trans_idx is .Some(ti) {
+                let tu = ti.to_u64()
+                if tu < gct_len { global_used[tu] = true }
+            }
+            let raw_b = std.bytes.Bytes.with_capacity(frame.image_data.raw_sub_blocks.len())
+            raw_b.push_bytes(frame.image_data.raw_sub_blocks)
+            out_frames.push(Frame {
+                left: frame.left,
+                top: frame.top,
+                width: frame.width,
+                height: frame.height,
+                interlaced: false,
+                sorted: frame.sorted,
+                local_color_table: .None,
+                gce: .Some(GraphicControlExt {
+                    disposal: 1u8,
+                    user_input,
+                    transparent_index: trans_idx,
+                    delay_cs,
+                }),
+                leading_extensions: clone_exts(frame.leading_extensions.view_of()),
+                image_data: ImageData {
+                    lzw_min_code_size: frame.image_data.lzw_min_code_size,
+                    raw_sub_blocks: raw_b.into_vec(),
+                },
+            })
+        } else {
+            // Record globally used colors from the winning buffer for GCT compaction
+            let winner_buf: [u8] = if used_mask { mask_u8.view_of() } else { raw_u8.view_of() }
+            for b in winner_buf {
+                let bu = b.to_u64()
+                if bu < gct_len { global_used[bu] = true }
+            }
+            if best_ti is .Some(ti) {
+                let tu = ti.to_u64()
+                if tu < gct_len { global_used[tu] = true }
+            }
+
+            out_frames.push(Frame {
+                left: min_x.to_u16(),
+                top: min_y.to_u16(),
+                width: bw.to_u16(),
+                height: bh.to_u16(),
+                interlaced: false,
+                sorted: false,
+                local_color_table: .None,
+                gce: .Some(GraphicControlExt {
+                    disposal: 1u8,
+                    user_input,
+                    transparent_index: best_ti,
+                    delay_cs,
+                }),
+                leading_extensions: clone_exts(frame.leading_extensions.view_of()),
+                image_data: ImageData {
+                    lzw_min_code_size: gct_min_cs,
+                    raw_sub_blocks: best_sub,
+                },
+            })
+        }
+    }
+
+    let result = GifFile {
+        version: gif.version,
+        screen: ScreenDescriptor {
+            width: gif.screen.width,
+            height: gif.screen.height,
+            color_resolution: gif.screen.color_resolution,
+            sorted: gif.screen.sorted,
+            bg_color_index: gif.screen.bg_color_index,
+            pixel_aspect_ratio: gif.screen.pixel_aspect_ratio,
+            global_color_table: .Some(clone_ct(gct)),
+        },
+        loop_count: gif.loop_count,
+        frames: out_frames,
+        trailing_extensions: clone_exts(gif.trailing_extensions.view_of()),
+    }
+
+    if level == 2 {
+        compact_global_gct_if_smaller(mut result, global_used.view_of(), false)?
+    } else if level >= 3 {
+        compact_global_gct_if_smaller(mut result, global_used.view_of(), true)?
+        // If global GCT could not shrink (e.g. full palette used across animation),
+        // compact individual large sub-rect frames with much fewer colors to LCTs.
+        if result.screen.global_color_table is .Some(final_gct) {
+            let fg_len = final_gct.len()
+            let fg_min_cs = min_code_size_for_colors(fg_len)
+            if fg_len >= 16 {
+                for fi in 0..result.frames.len() {
+                    let f = result.frames[fi]
+                    let rlen = f.width.to_u64() * f.height.to_u64()
+                    if rlen >= 256 && f.local_color_table.is_none() {
+                        if rlen > dec_out.len() {
+                            dec_out = Vec.filled<u8>(rlen, 0u8)
+                        }
+                        let dn = lzw_decode_raw_into(f.image_data.lzw_min_code_size, f.image_data.raw_sub_blocks.view_of(), rlen, mut dec_scratch, mut dec_out)?
+                        if dn < rlen {
+                            for z in dn..rlen { dec_out[z] = 0u8 }
+                        }
+                        let fti: Option<u8> = match f.gce { .Some(g) => g.transparent_index, .None => .None }
+                        let (cct, cidx, cti) = compact_palette(final_gct, dec_out.view_of()[0..rlen], fti)
+                        let c_min_cs = min_code_size_for_colors(cct.len())
+                        if c_min_cs + 2 <= fg_min_cs {
+                            let c_bytes = (1u64 << (cct.size_bits().to_u64() + 1)) * 3
+                            let c_sub = lzw_encode_sub_blocks_reuse(c_min_cs, cidx.view_of(), mut enc_scratch)?
+                            if c_bytes + c_sub.len() < f.image_data.raw_sub_blocks.len() {
+                                let new_gce: Option<GraphicControlExt> = match f.gce {
+                                    .Some(g) => .Some(GraphicControlExt {
+                                        disposal: g.disposal,
+                                        user_input: g.user_input,
+                                        transparent_index: cti,
+                                        delay_cs: g.delay_cs,
+                                    }),
+                                    .None => .None,
+                                }
+                                result.frames[fi].local_color_table = .Some(cct)
+                                result.frames[fi].gce = new_gce
+                                result.frames[fi].image_data = ImageData {
+                                    lzw_min_code_size: c_min_cs,
+                                    raw_sub_blocks: c_sub,
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .Some(result)
+}
+
 /// Fast-path optimizer for single-GCT GIFs using `u16` index canvases, early-exit
 /// bbox scanning, and direct LZW sub-block streaming with zero RGB hashing.
 priv fn optimize_gif_indexed(gif: GifFile, level: u8, keep_empty: bool) -> Option<GifFile> fails { GifError } {
+    if all_frames_nodisp(gif) {
+        if optimize_gif_indexed_nodisp(gif, level, keep_empty)? is .Some(zero_copy) {
+            return .Some(zero_copy)
+        }
+    }
     let gct = match gif.screen.global_color_table {
         .Some(ct) => ct,
         .None => return .None,
@@ -1671,6 +2359,7 @@ pub fn optimize_gif(gif: GifFile, level: u8, keep_empty: bool) -> GifFile fails 
 
     // Output state tracking: exact canvas entering the next output frame.
     let out_prev: Vec<u32> = Vec.filled<u32>(canvas_len, TRANSPARENT_PX)
+    let out_eq_orig: bool = true
     let dec_scratch = LzwDecodeScratch.new()
     let enc_scratch = LzwEncodeScratch.new()
     let out_frames: Vec<Frame> = Vec.with_capacity<Frame>(gif.frames.len())
@@ -1815,6 +2504,7 @@ pub fn optimize_gif(gif: GifFile, level: u8, keep_empty: bool) -> GifFile fails 
                     out_frames.push(dummy)
                     out_prev = cur_canvas
                 }
+                out_eq_orig = out_eq_orig && !upgraded_prev_disposal && orig_disposal <= 1u8
             },
             .Some((x0, y0, bw, bh)) => {
                 // Determine safe output disposal for this frame:
@@ -1822,50 +2512,170 @@ pub fn optimize_gif(gif: GifFile, level: u8, keep_empty: bool) -> GifFile fails 
                 // keep disposal 1 (asis) here and let the next frame upgrade to 2 if needed.
                 let out_disp: u8 = 1u8
                 let raw_rect = extract_rect_pixels(cur_canvas.view_of(), base_canvas.view_of(), sw, x0, y0, bw, bh, false)
-                let (raw_ct, raw_idx, raw_ti) = build_palette_and_indices(raw_rect.view_of(), ct, trans_idx)
+                let can_use_orig = out_eq_orig && !upgraded_prev_disposal && orig_disposal <= 1u8
+                let raw_fits_256 = has_at_most_opaque_colors(raw_rect.view_of(), 256u64)
 
-                let best_frame: Frame = if level == 1 {
-                    encode_from_palette(
-                        raw_ct, raw_idx.view_of(), raw_ti,
-                        x0.to_u16(), y0.to_u16(), bw.to_u16(), bh.to_u16(),
-                        out_gct, delay_cs, out_disp, user_input,
-                        frame.leading_extensions.view_of(),
-                        0u8, mut enc_scratch,
-                    )?
-                } else if level == 2 {
-                    let cand_gct_raw = encode_from_palette(
-                        raw_ct, raw_idx.view_of(), raw_ti,
-                        x0.to_u16(), y0.to_u16(), bw.to_u16(), bh.to_u16(),
-                        out_gct, delay_cs, out_disp, user_input,
-                        frame.leading_extensions.view_of(),
-                        0u8, mut enc_scratch,
-                    )?
-                    let cand_raw = encode_from_palette(
-                        raw_ct, raw_idx.view_of(), raw_ti,
-                        x0.to_u16(), y0.to_u16(), bw.to_u16(), bh.to_u16(),
-                        out_gct, delay_cs, out_disp, user_input,
-                        frame.leading_extensions.view_of(),
-                        1u8, mut enc_scratch,
-                    )?
-                    let sg = estimated_frame_size(cand_gct_raw)
-                    let sr = estimated_frame_size(cand_raw)
-                    let allow_mask = has_at_most_opaque_colors(raw_rect.view_of(), 255u64)
-                    if allow_mask {
-                        let (masked_rect, any_masked) = extract_rect_pixels_with_mask_flag(cur_canvas.view_of(), base_canvas.view_of(), sw, x0, y0, bw, bh)
-                        if any_masked {
-                            let cand_mask = encode_sub_rect_candidate(
-                                masked_rect.view_of(),
-                                x0.to_u16(), y0.to_u16(), bw.to_u16(), bh.to_u16(),
-                                ct, out_gct, trans_idx,
-                                delay_cs, out_disp, user_input,
-                                frame.leading_extensions.view_of(),
-                                1u8, mut enc_scratch,
-                            )?
-                            let sm = estimated_frame_size(cand_mask)
-                            if sg <= sr && sg <= sm {
+                // Fast lossless path for multi-LCT frames whose composited bbox exceeds 256 colors
+                // (e.g. iss634.gif): keep the frame's own LCT and mask unchanged pixels using its own
+                // transparent index (zero quantization!), picking the smaller of original vs self-masked.
+                let best_frame: Frame = if can_use_orig && !raw_fits_256 {
+                    let orig_raw_b = std.bytes.Bytes.with_capacity(frame.image_data.raw_sub_blocks.len())
+                    orig_raw_b.push_bytes(frame.image_data.raw_sub_blocks)
+                    let orig_cand = Frame {
+                        left: frame.left,
+                        top: frame.top,
+                        width: frame.width,
+                        height: frame.height,
+                        interlaced: frame.interlaced,
+                        sorted: frame.sorted,
+                        local_color_table: clone_ct_opt(frame.local_color_table),
+                        gce: .Some(GraphicControlExt {
+                            disposal: 1u8,
+                            user_input,
+                            transparent_index: trans_idx,
+                            delay_cs,
+                        }),
+                        leading_extensions: clone_exts(frame.leading_extensions.view_of()),
+                        image_data: ImageData {
+                            lzw_min_code_size: frame.image_data.lzw_min_code_size,
+                            raw_sub_blocks: orig_raw_b.into_vec(),
+                        },
+                    }
+                    if level >= 2 && !frame.interlaced && ct.is_some() {
+                        if ct is .Some(fct) {
+                            let fl = frame.left.to_u64()
+                            let ft = frame.top.to_u64()
+                            let fw = frame.width.to_u64()
+                            let fh = frame.height.to_u64()
+                            let fclen = fct.len()
+                            let fcols = fct.colors.view_of()
+                            let used_self: Vec<bool> = Vec.filled<bool>(fclen, false)
+                            let self_buf: Vec<u8> = Vec.with_capacity<u8>(fw * fh)
+                            let self_mask_pos: Vec<u32> = Vec.with_capacity<u32>(fw * fh)
+                            let any_self_masked = false
+                            let pos_s: u32 = 0u32
+                            for dy in 0..fh {
+                                let y = ft + dy
+                                let srow = dy * fw
+                                let drow = y * sw
+                                for dx in 0..fw {
+                                    let x = fl + dx
+                                    let sidx = indices[srow + dx]
+                                    let is_t = match trans_idx { .Some(ti) => sidx == ti, .None => false }
+                                    let in_bounds = x < sw && y < sh
+                                    let unchanged = is_t || !in_bounds || (sidx.to_u64() < fclen && pack_rgb(fcols[sidx.to_u64()]) == base_canvas[drow + x])
+                                    if unchanged {
+                                        self_buf.push(0u8)
+                                        self_mask_pos.push(pos_s)
+                                        any_self_masked = true
+                                    } else {
+                                        self_buf.push(sidx)
+                                        let su = sidx.to_u64()
+                                        if su < fclen { used_self[su] = true }
+                                    }
+                                    pos_s = pos_s + 1u32
+                                }
+                            }
+                            let mti_opt: Option<u8> = if !any_self_masked {
+                                .None
+                            } else {
+                                match trans_idx {
+                                    .Some(pt) if pt.to_u64() < fclen && !used_self[pt.to_u64()] => .Some(pt),
+                                    _ => loop (k: u64 = 0) {
+                                        if k >= fclen { break .None }
+                                        if !used_self[k] { break .Some(k.to_u8()) }
+                                        continue(k + 1)
+                                    },
+                                }
+                            }
+                            if mti_opt is .Some(mti) {
+                                for mp in self_mask_pos {
+                                    self_buf[mp.to_u64()] = mti
+                                }
+                                let min_cs = min_code_size_for_colors(fclen)
+                                let m_sub = lzw_encode_sub_blocks_reuse(min_cs, self_buf.view_of(), mut enc_scratch)?
+                                if m_sub.len() < orig_cand.image_data.raw_sub_blocks.len() {
+                                    Frame {
+                                        left: frame.left,
+                                        top: frame.top,
+                                        width: frame.width,
+                                        height: frame.height,
+                                        interlaced: false,
+                                        sorted: frame.sorted,
+                                        local_color_table: clone_ct_opt(frame.local_color_table),
+                                        gce: .Some(GraphicControlExt {
+                                            disposal: 1u8,
+                                            user_input,
+                                            transparent_index: .Some(mti),
+                                            delay_cs,
+                                        }),
+                                        leading_extensions: clone_exts(frame.leading_extensions.view_of()),
+                                        image_data: ImageData {
+                                            lzw_min_code_size: min_cs,
+                                            raw_sub_blocks: m_sub,
+                                        },
+                                    }
+                                } else {
+                                    move orig_cand
+                                }
+                            } else {
+                                move orig_cand
+                            }
+                        } else {
+                            move orig_cand
+                        }
+                    } else {
+                        move orig_cand
+                    }
+                } else {
+                    let (raw_ct, raw_idx, raw_ti) = build_palette_and_indices(raw_rect.view_of(), ct, trans_idx)
+                    let rgba_best: Frame = if level == 1 {
+                        encode_from_palette(
+                            raw_ct, raw_idx.view_of(), raw_ti,
+                            x0.to_u16(), y0.to_u16(), bw.to_u16(), bh.to_u16(),
+                            out_gct, delay_cs, out_disp, user_input,
+                            frame.leading_extensions.view_of(),
+                            0u8, mut enc_scratch,
+                        )?
+                    } else if level == 2 {
+                        let cand_gct_raw = encode_from_palette(
+                            raw_ct, raw_idx.view_of(), raw_ti,
+                            x0.to_u16(), y0.to_u16(), bw.to_u16(), bh.to_u16(),
+                            out_gct, delay_cs, out_disp, user_input,
+                            frame.leading_extensions.view_of(),
+                            0u8, mut enc_scratch,
+                        )?
+                        let cand_raw = encode_from_palette(
+                            raw_ct, raw_idx.view_of(), raw_ti,
+                            x0.to_u16(), y0.to_u16(), bw.to_u16(), bh.to_u16(),
+                            out_gct, delay_cs, out_disp, user_input,
+                            frame.leading_extensions.view_of(),
+                            1u8, mut enc_scratch,
+                        )?
+                        let sg = estimated_frame_size(cand_gct_raw)
+                        let sr = estimated_frame_size(cand_raw)
+                        let allow_mask = has_at_most_opaque_colors(raw_rect.view_of(), 255u64)
+                        if allow_mask {
+                            let (masked_rect, any_masked) = extract_rect_pixels_with_mask_flag(cur_canvas.view_of(), base_canvas.view_of(), sw, x0, y0, bw, bh)
+                            if any_masked {
+                                let cand_mask = encode_sub_rect_candidate(
+                                    masked_rect.view_of(),
+                                    x0.to_u16(), y0.to_u16(), bw.to_u16(), bh.to_u16(),
+                                    ct, out_gct, trans_idx,
+                                    delay_cs, out_disp, user_input,
+                                    frame.leading_extensions.view_of(),
+                                    1u8, mut enc_scratch,
+                                )?
+                                let sm = estimated_frame_size(cand_mask)
+                                if sg <= sr && sg <= sm {
+                                    move cand_gct_raw
+                                } else if sm < sr {
+                                    move cand_mask
+                                } else {
+                                    move cand_raw
+                                }
+                            } else if sg <= sr {
                                 move cand_gct_raw
-                            } else if sm < sr {
-                                move cand_mask
                             } else {
                                 move cand_raw
                             }
@@ -1874,68 +2684,70 @@ pub fn optimize_gif(gif: GifFile, level: u8, keep_empty: bool) -> GifFile fails 
                         } else {
                             move cand_raw
                         }
-                    } else if sg <= sr {
-                        move cand_gct_raw
                     } else {
-                        move cand_raw
-                    }
-                } else {
-                    // level >= 3: evaluate preserve/trailing-trim/full-compact x raw/masked and pick smallest
-                    let c0 = encode_from_palette(
-                        raw_ct, raw_idx.view_of(), raw_ti,
-                        x0.to_u16(), y0.to_u16(), bw.to_u16(), bh.to_u16(),
-                        out_gct, delay_cs, out_disp, user_input,
-                        frame.leading_extensions.view_of(),
-                        0u8, mut enc_scratch,
-                    )?
-                    let c1 = encode_from_palette(
-                        raw_ct, raw_idx.view_of(), raw_ti,
-                        x0.to_u16(), y0.to_u16(), bw.to_u16(), bh.to_u16(),
-                        out_gct, delay_cs, out_disp, user_input,
-                        frame.leading_extensions.view_of(),
-                        1u8, mut enc_scratch,
-                    )?
-                    let c3 = encode_from_palette(
-                        raw_ct, raw_idx.view_of(), raw_ti,
-                        x0.to_u16(), y0.to_u16(), bw.to_u16(), bh.to_u16(),
-                        out_gct, delay_cs, out_disp, user_input,
-                        frame.leading_extensions.view_of(),
-                        2u8, mut enc_scratch,
-                    )?
-                    let s0 = estimated_frame_size(c0)
-                    let s1 = estimated_frame_size(c1)
-                    let s3 = estimated_frame_size(c3)
-                    let allow_mask = has_at_most_opaque_colors(raw_rect.view_of(), 255u64)
-                    if allow_mask {
-                        let (masked_rect, any_masked) = extract_rect_pixels_with_mask_flag(cur_canvas.view_of(), base_canvas.view_of(), sw, x0, y0, bw, bh)
-                        if any_masked {
-                            let (mask_ct, mask_idx, mask_ti) = build_palette_and_indices(masked_rect.view_of(), ct, trans_idx)
-                            let c2 = encode_from_palette(
-                                mask_ct, mask_idx.view_of(), mask_ti,
-                                x0.to_u16(), y0.to_u16(), bw.to_u16(), bh.to_u16(),
-                                out_gct, delay_cs, out_disp, user_input,
-                                frame.leading_extensions.view_of(),
-                                1u8, mut enc_scratch,
-                            )?
-                            let c4 = encode_from_palette(
-                                mask_ct, mask_idx.view_of(), mask_ti,
-                                x0.to_u16(), y0.to_u16(), bw.to_u16(), bh.to_u16(),
-                                out_gct, delay_cs, out_disp, user_input,
-                                frame.leading_extensions.view_of(),
-                                2u8, mut enc_scratch,
-                            )?
-                            let s2 = estimated_frame_size(c2)
-                            let s4 = estimated_frame_size(c4)
-                            if s0 <= s1 && s0 <= s2 && s0 <= s3 && s0 <= s4 {
+                        // level >= 3: evaluate preserve/trailing-trim/full-compact x raw/masked and pick smallest
+                        let c0 = encode_from_palette(
+                            raw_ct, raw_idx.view_of(), raw_ti,
+                            x0.to_u16(), y0.to_u16(), bw.to_u16(), bh.to_u16(),
+                            out_gct, delay_cs, out_disp, user_input,
+                            frame.leading_extensions.view_of(),
+                            0u8, mut enc_scratch,
+                        )?
+                        let c1 = encode_from_palette(
+                            raw_ct, raw_idx.view_of(), raw_ti,
+                            x0.to_u16(), y0.to_u16(), bw.to_u16(), bh.to_u16(),
+                            out_gct, delay_cs, out_disp, user_input,
+                            frame.leading_extensions.view_of(),
+                            1u8, mut enc_scratch,
+                        )?
+                        let c3 = encode_from_palette(
+                            raw_ct, raw_idx.view_of(), raw_ti,
+                            x0.to_u16(), y0.to_u16(), bw.to_u16(), bh.to_u16(),
+                            out_gct, delay_cs, out_disp, user_input,
+                            frame.leading_extensions.view_of(),
+                            2u8, mut enc_scratch,
+                        )?
+                        let s0 = estimated_frame_size(c0)
+                        let s1 = estimated_frame_size(c1)
+                        let s3 = estimated_frame_size(c3)
+                        let allow_mask = has_at_most_opaque_colors(raw_rect.view_of(), 255u64)
+                        if allow_mask {
+                            let (masked_rect, any_masked) = extract_rect_pixels_with_mask_flag(cur_canvas.view_of(), base_canvas.view_of(), sw, x0, y0, bw, bh)
+                            if any_masked {
+                                let (mask_ct, mask_idx, mask_ti) = build_palette_and_indices(masked_rect.view_of(), ct, trans_idx)
+                                let c2 = encode_from_palette(
+                                    mask_ct, mask_idx.view_of(), mask_ti,
+                                    x0.to_u16(), y0.to_u16(), bw.to_u16(), bh.to_u16(),
+                                    out_gct, delay_cs, out_disp, user_input,
+                                    frame.leading_extensions.view_of(),
+                                    1u8, mut enc_scratch,
+                                )?
+                                let c4 = encode_from_palette(
+                                    mask_ct, mask_idx.view_of(), mask_ti,
+                                    x0.to_u16(), y0.to_u16(), bw.to_u16(), bh.to_u16(),
+                                    out_gct, delay_cs, out_disp, user_input,
+                                    frame.leading_extensions.view_of(),
+                                    2u8, mut enc_scratch,
+                                )?
+                                let s2 = estimated_frame_size(c2)
+                                let s4 = estimated_frame_size(c4)
+                                if s0 <= s1 && s0 <= s2 && s0 <= s3 && s0 <= s4 {
+                                    move c0
+                                } else if s1 <= s2 && s1 <= s3 && s1 <= s4 {
+                                    move c1
+                                } else if s2 <= s3 && s2 <= s4 {
+                                    move c2
+                                } else if s3 <= s4 {
+                                    move c3
+                                } else {
+                                    move c4
+                                }
+                            } else if s0 <= s1 && s0 <= s3 {
                                 move c0
-                            } else if s1 <= s2 && s1 <= s3 && s1 <= s4 {
+                            } else if s1 <= s3 {
                                 move c1
-                            } else if s2 <= s3 && s2 <= s4 {
-                                move c2
-                            } else if s3 <= s4 {
-                                move c3
                             } else {
-                                move c4
+                                move c3
                             }
                         } else if s0 <= s1 && s0 <= s3 {
                             move c0
@@ -1944,17 +2756,48 @@ pub fn optimize_gif(gif: GifFile, level: u8, keep_empty: bool) -> GifFile fails 
                         } else {
                             move c3
                         }
-                    } else if s0 <= s1 && s0 <= s3 {
-                        move c0
-                    } else if s1 <= s3 {
-                        move c1
+                    }
+                    // Also keep original frame verbatim if it is strictly smaller and safe
+                    if can_use_orig && !frame.interlaced {
+                        let orig_lct_sz: u64 = match frame.local_color_table {
+                            .Some(lct) => (1u64 << (lct.size_bits().to_u64() + 1)) * 3,
+                            .None => 0u64,
+                        }
+                        let orig_sz = 19u64 + orig_lct_sz + frame.image_data.raw_sub_blocks.len()
+                        if orig_sz < estimated_frame_size(rgba_best) {
+                            let orig_raw_b = std.bytes.Bytes.with_capacity(frame.image_data.raw_sub_blocks.len())
+                            orig_raw_b.push_bytes(frame.image_data.raw_sub_blocks)
+                            Frame {
+                                left: frame.left,
+                                top: frame.top,
+                                width: frame.width,
+                                height: frame.height,
+                                interlaced: false,
+                                sorted: frame.sorted,
+                                local_color_table: clone_ct_opt(frame.local_color_table),
+                                gce: .Some(GraphicControlExt {
+                                    disposal: 1u8,
+                                    user_input,
+                                    transparent_index: trans_idx,
+                                    delay_cs,
+                                }),
+                                leading_extensions: clone_exts(frame.leading_extensions.view_of()),
+                                image_data: ImageData {
+                                    lzw_min_code_size: frame.image_data.lzw_min_code_size,
+                                    raw_sub_blocks: orig_raw_b.into_vec(),
+                                },
+                            }
+                        } else {
+                            move rgba_best
+                        }
                     } else {
-                        move c3
+                        move rgba_best
                     }
                 }
 
                 out_frames.push(best_frame)
                 out_prev = cur_canvas
+                out_eq_orig = orig_disposal <= 1u8
             },
         }
 
