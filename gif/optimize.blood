@@ -11,7 +11,7 @@ pub enum OptimizeMode {
 }
 
 pub const TRANSPARENT_PX: u32 = 0u32
-const INDEXED_TAG: u32 = 0x80000000u32
+pub const INDEXED_TAG: u32 = 0x80000000u32
 
 pub fn pack_rgb(c: Rgb) -> u32 {
     0xFF000000u32 | (c.r.to_u32() << 16) | (c.g.to_u32() << 8) | c.b.to_u32()
@@ -43,7 +43,7 @@ pub fn active_color_table(frame: Frame, gct: Option<ColorTable>) -> Option<Color
     }
 }
 
-priv fn can_use_indexed(gif: GifFile) -> bool {
+pub fn can_use_indexed(gif: GifFile) -> bool {
     let gct = match gif.screen.global_color_table {
         .Some(ct) => ct,
         .None => return false,
@@ -276,7 +276,7 @@ priv fn find_free_slot(used: [bool], preferred: Option<u8>) -> Option<u8> {
 }
 
 @overflow(wrap)
-priv fn pack_indexed_u32_to_u8(
+pub fn pack_indexed_u32_to_u8(
     pixels: [u32],
     gct_len: u64,
     preferred_trans: Option<u8>,
@@ -323,10 +323,15 @@ pub struct PaletteLut {
 }
 
 @overflow(wrap)
-pub fn PaletteLut.from_colors(colors: [Rgb]) -> PaletteLut {
+pub fn PaletteLut.from_colors_skip(colors: [Rgb], skip_idx: Option<u8>) -> PaletteLut {
     let keys: Vec<u32> = Vec.filled<u32>(1024u64, 0u32)
     let vals: Vec<u8> = Vec.filled<u8>(1024u64, 0u8)
     for i in 0..colors.len() {
+        if skip_idx is .Some(sk) {
+            if i.to_u8() == sk {
+                continue
+            }
+        }
         let px = pack_rgb(colors[i])
         let slot: u64 = ((px * 2654435761u32) >> 22).to_u64()
         loop (s: u64 = slot) {
@@ -345,6 +350,10 @@ pub fn PaletteLut.from_colors(colors: [Rgb]) -> PaletteLut {
     PaletteLut { keys, vals }
 }
 
+pub fn PaletteLut.from_colors(colors: [Rgb]) -> PaletteLut {
+    PaletteLut.from_colors_skip(colors, .None)
+}
+
 @overflow(wrap)
 pub fn PaletteLut.lookup(lut: PaletteLut, px: u32) -> i64 {
     let slot: u64 = ((px * 2654435761u32) >> 22).to_u64()
@@ -361,17 +370,16 @@ pub fn PaletteLut.lookup(lut: PaletteLut, px: u32) -> i64 {
 }
 
 @overflow(wrap)
-priv fn try_map_with_table(
+pub fn try_map_with_lut(
     pixels: [u32],
-    ct: ColorTable,
+    lut: PaletteLut,
+    n: u64,
     need_trans: bool,
     preferred_trans: Option<u8>,
 ) -> Option<(Vec<u8>, Option<u8>)> {
-    let n = ct.colors.len()
     if n == 0 || n > 256 {
         return .None
     }
-    let lut = PaletteLut.from_colors(ct.colors.view_of())
     let used: Vec<bool> = Vec.filled<bool>(n, false)
     let plen = pixels.len()
     let out: Vec<u8> = Vec.filled<u8>(plen, 0u8)
@@ -406,6 +414,20 @@ priv fn try_map_with_table(
     }
 
     .Some((out, trans_out))
+}
+
+priv fn try_map_with_table(
+    pixels: [u32],
+    ct: ColorTable,
+    need_trans: bool,
+    preferred_trans: Option<u8>,
+) -> Option<(Vec<u8>, Option<u8>)> {
+    let n = ct.colors.len()
+    if n == 0 || n > 256 {
+        return .None
+    }
+    let lut = PaletteLut.from_colors(ct.colors.view_of())
+    try_map_with_lut(pixels, lut, n, need_trans, preferred_trans)
 }
 
 pub fn has_transparent_pixel(pixels: [u32]) -> bool {
@@ -1651,9 +1673,7 @@ pub struct RgbaFrame {
     pub preferred_trans: Option<u8>
 }
 
-/// Renders every frame in `gif` to a full logical-screen RGBA buffer, honoring
-/// frame offsets, interlacing, transparency, and disposal methods.
-pub fn render_rgba_frames(gif: GifFile) -> Vec<RgbaFrame> fails { GifError } {
+priv fn render_frames_mode(gif: GifFile, indexed: bool) -> Vec<RgbaFrame> fails { GifError } {
     let sw = gif.screen.width.to_u64()
     let sh = gif.screen.height.to_u64()
     let canvas_len = sw * sh
@@ -1672,7 +1692,7 @@ pub fn render_rgba_frames(gif: GifFile) -> Vec<RgbaFrame> fails { GifError } {
             saved = clone_u32_vec(prev.view_of())
         }
         let cur = clone_u32_vec(prev.view_of())
-        composite_frame(mut cur, sw, sh, frame, idx, ct, gce.transparent_index, false)
+        composite_frame(mut cur, sw, sh, frame, idx, ct, gce.transparent_index, indexed)
         let next_prev = advance_orig_canvas(cur.view_of(), saved.view_of(), sw, sh, frame, gce.disposal)
         out.push(RgbaFrame {
             pixels: cur,
@@ -1685,6 +1705,19 @@ pub fn render_rgba_frames(gif: GifFile) -> Vec<RgbaFrame> fails { GifError } {
         prev = next_prev
     }
     out
+}
+
+/// Renders every frame in `gif` to a full logical-screen RGBA buffer, honoring
+/// frame offsets, interlacing, transparency, and disposal methods.
+pub fn render_rgba_frames(gif: GifFile) -> Vec<RgbaFrame> fails { GifError } {
+    render_frames_mode(gif, false)?
+}
+
+/// Renders every frame in `gif` to a full logical-screen indexed buffer (`INDEXED_TAG | idx`),
+/// honoring frame offsets, interlacing, transparency, and disposal methods.
+/// Callers must ensure `can_use_indexed(gif)` is true.
+pub fn render_indexed_frames(gif: GifFile) -> Vec<RgbaFrame> fails { GifError } {
+    render_frames_mode(gif, true)?
 }
 
 priv fn render_all_frames(gif: GifFile) -> Vec<Vec<u32>> fails { GifError } {
