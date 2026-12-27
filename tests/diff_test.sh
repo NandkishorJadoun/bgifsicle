@@ -16,6 +16,11 @@ if [[ -z "$GIFSICLE" ]]; then
     exit 1
 fi
 
+if ! command -v python3 >/dev/null 2>&1; then
+    echo "error: 'python3' not found in PATH" >&2
+    exit 1
+fi
+
 shopt -s nullglob
 gifs=("$FIXTURES_DIR"/*.gif "$FIXTURES_DIR"/*.GIF)
 
@@ -30,6 +35,234 @@ trap 'rm -rf "$tmp"' EXIT
 
 pass=0
 fail=0
+
+normalize_info() {
+    # Normalize filename header and palette/layout differences because gifsicle
+    # re-packs color tables, drops unused LCTs, resets background to 0, and
+    # renumbers unused transparent indices even on passthrough, while bgifsicle
+    # preserves wire LZW bytes and original color tables verbatim.
+    python3 -c '
+import re, sys
+out = []
+for idx, line in enumerate(sys.stdin):
+    if idx == 0:
+        line = re.sub(r"^\* \S+", "* <out>", line)
+    if re.match(r"^  (global color table \[\d+\]|background \d+)$", line.rstrip("\n")):
+        continue
+    if re.match(r"^    local color table \[\d+\]$", line.rstrip("\n")):
+        continue
+    line = re.sub(r" transparent \d+$", " transparent <idx>", line)
+    out.append(line)
+sys.stdout.write("".join(out))
+' < "$1" > "$2"
+}
+
+verify_pixels_and_timing() {
+    local ref_gif="$1"
+    local out_gif="$2"
+    local exact_frames="$3"
+    python3 - "$ref_gif" "$out_gif" "$exact_frames" <<'PY'
+import struct, sys
+
+def read_ct(data, pos, bits):
+    n = 1 << (bits + 1)
+    return [tuple(data[pos + i * 3 : pos + i * 3 + 3]) for i in range(n)], pos + n * 3
+
+def deinterlace(w, h, src):
+    out = bytearray(w * h)
+    src_row = 0
+    for start, step in ((0, 8), (4, 8), (2, 4), (1, 2)):
+        row = start
+        while row < h:
+            s_off = src_row * w
+            if s_off >= len(src):
+                return bytes(out)
+            d_off = row * w
+            n = min(w, len(src) - s_off)
+            out[d_off : d_off + n] = src[s_off : s_off + n]
+            src_row += 1
+            row += step
+    return bytes(out)
+
+def decode_lzw(min_cs, raw):
+    pos = 0
+    buf = bytearray()
+    while pos < len(raw):
+        ln = raw[pos]
+        pos += 1
+        if ln == 0:
+            break
+        buf.extend(raw[pos : pos + ln])
+        pos += ln
+    clear = 1 << min_cs
+    eoi = clear + 1
+    cs = min_cs + 1
+    nxt = eoi + 1
+    tbl = {i: bytes([i]) for i in range(clear)}
+    bb = nb = bp = 0
+    prev = None
+    out = bytearray()
+    while True:
+        while nb < cs and bp < len(buf):
+            bb |= buf[bp] << nb
+            nb += 8
+            bp += 1
+        if nb < cs:
+            break
+        code = bb & ((1 << cs) - 1)
+        bb >>= cs
+        nb -= cs
+        if code == clear:
+            cs = min_cs + 1
+            nxt = eoi + 1
+            tbl = {i: bytes([i]) for i in range(clear)}
+            prev = None
+            continue
+        if code == eoi:
+            break
+        if code in tbl:
+            entry = tbl[code]
+        elif code == nxt and prev is not None:
+            entry = prev + prev[:1]
+        else:
+            raise ValueError(f"corrupt LZW code {code} (next={nxt})")
+        out.extend(entry)
+        if prev is not None and nxt < 4096:
+            tbl[nxt] = prev + entry[:1]
+            nxt += 1
+            if nxt == (1 << cs) and cs < 12:
+                cs += 1
+        prev = entry
+    return bytes(out)
+
+def render_gif(path):
+    d = open(path, "rb").read()
+    if d[:6] not in (b"GIF87a", b"GIF89a"):
+        raise ValueError(f"{path}: bad header")
+    w, h, packed, _bg, _par = struct.unpack_from("<HHBBB", d, 6)
+    pos = 13
+    gct = None
+    if packed & 0x80:
+        gct, pos = read_ct(d, pos, packed & 7)
+    canvas = [(0, 0, 0, 0)] * (w * h)
+    saved = None
+    gce = (0, 0, None)
+    frames = []
+    while pos < len(d):
+        tok = d[pos]
+        pos += 1
+        if tok == 0x3B:
+            break
+        if tok == 0x21:
+            lbl = d[pos]
+            pos += 1
+            if lbl == 0xF9:
+                ln = d[pos]
+                pos += 1
+                gp, delay, ti = struct.unpack_from("<BHB", d, pos)
+                pos += ln
+                gce = ((gp >> 2) & 7, delay, ti if (gp & 1) else None)
+                while d[pos] != 0:
+                    pos += 1 + d[pos]
+                pos += 1
+            else:
+                while d[pos] != 0:
+                    pos += 1 + d[pos]
+                pos += 1
+        elif tok == 0x2C:
+            left, top, fw, fh, ip = struct.unpack_from("<HHHHB", d, pos)
+            pos += 9
+            ct = gct
+            if ip & 0x80:
+                ct, pos = read_ct(d, pos, ip & 7)
+            min_cs = d[pos]
+            pos += 1
+            st = pos
+            while d[pos] != 0:
+                pos += 1 + d[pos]
+            pos += 1
+            px = decode_lzw(min_cs, d[st:pos])
+            if ip & 0x40:
+                px = deinterlace(fw, fh, px)
+            disp, delay, ti = gce
+            if disp == 3:
+                saved = canvas[:]
+            for dy in range(fh):
+                y = top + dy
+                if y >= h:
+                    break
+                for dx in range(fw):
+                    x = left + dx
+                    if x >= w:
+                        break
+                    idx = px[dy * fw + dx]
+                    if ti is not None and idx == ti:
+                        continue
+                    r, g, b = ct[idx]
+                    canvas[y * w + x] = (r, g, b, 255)
+            frames.append((tuple(canvas), delay))
+            if disp == 2:
+                for dy in range(fh):
+                    y = top + dy
+                    if y >= h:
+                        break
+                    for dx in range(fw):
+                        x = left + dx
+                        if x >= w:
+                            break
+                        canvas[y * w + x] = (0, 0, 0, 0)
+            elif disp == 3 and saved is not None:
+                canvas = saved
+            gce = (0, 0, None)
+        else:
+            raise ValueError(f"{path}: unexpected block 0x{tok:02x}")
+    return (w, h), frames
+
+def coalesce(frames):
+    out = []
+    for px, delay in frames:
+        if out and out[-1][0] == px:
+            out[-1] = (px, out[-1][1] + delay)
+        else:
+            out.append((px, delay))
+    return out
+
+ref_sz, ref_f = render_gif(sys.argv[1])
+out_sz, out_f = render_gif(sys.argv[2])
+exact_frames = sys.argv[3] == "1"
+
+if ref_sz != out_sz:
+    print(f"canvas size mismatch: ref={ref_sz} out={out_sz}")
+    sys.exit(1)
+
+if exact_frames:
+    if len(ref_f) != len(out_f):
+        print(f"frame count mismatch: ref={len(ref_f)} out={len(out_f)}")
+        sys.exit(1)
+    for i, ((rp, rd), (op, od)) in enumerate(zip(ref_f, out_f)):
+        if rd != od:
+            print(f"frame {i} delay mismatch: ref={rd} out={od}")
+            sys.exit(1)
+        if rp != op:
+            diffs = sum(a != b for a, b in zip(rp, op))
+            print(f"frame {i} pixel mismatch: {diffs} pixels differ")
+            sys.exit(1)
+else:
+    rc = coalesce(ref_f)
+    oc = coalesce(out_f)
+    if len(rc) != len(oc):
+        print(f"coalesced timeline mismatch: ref={len(rc)} frames ({[d for _, d in rc]}) out={len(oc)} frames ({[d for _, d in oc]})")
+        sys.exit(1)
+    for i, ((rp, rd), (op, od)) in enumerate(zip(rc, oc)):
+        if rd != od:
+            print(f"timeline step {i} delay mismatch: ref={rd} out={od}")
+            sys.exit(1)
+        if rp != op:
+            diffs = sum(a != b for a, b in zip(rp, op))
+            print(f"timeline step {i} pixel mismatch: {diffs} pixels differ")
+            sys.exit(1)
+PY
+}
 
 compare_info() {
     local label="$1"
@@ -51,17 +284,37 @@ check_roundtrip() {
     shift
     "$BGIFSICLE" "$@" -o "$tmp/b.gif"
     "$GIFSICLE" "$@" -o "$tmp/g.gif"
-    "$GIFSICLE" --info "$tmp/b.gif" > "$tmp/b.info"
-    "$GIFSICLE" --info "$tmp/g.gif" > "$tmp/g.info"
-    # Normalize the filename header line before comparing
-    sd '^\* \S+' '* <out>' "$tmp/b.info"
-    sd '^\* \S+' '* <out>' "$tmp/g.info"
+    "$GIFSICLE" --info "$tmp/b.gif" > "$tmp/b.raw.info"
+    "$GIFSICLE" --info "$tmp/g.gif" > "$tmp/g.raw.info"
+    normalize_info "$tmp/b.raw.info" "$tmp/b.info"
+    normalize_info "$tmp/g.raw.info" "$tmp/g.info"
     if diff -u "$tmp/g.info" "$tmp/b.info" > "$tmp/diff.txt"; then
-        echo "PASS  [$label] output validates identically in gifsicle --info"
+        if err="$(verify_pixels_and_timing "$tmp/g.gif" "$tmp/b.gif" 1)"; then
+            echo "PASS  [$label] matches gifsicle structure, pixels, and timing"
+            pass=$((pass + 1))
+        else
+            echo "FAIL  [$label] pixel/timing differs from gifsicle: $err"
+            fail=$((fail + 1))
+        fi
+    else
+        echo "FAIL  [$label] structure differs in gifsicle --info:"
+        cat "$tmp/diff.txt"
+        fail=$((fail + 1))
+    fi
+}
+
+check_opt_exact() {
+    local label="$1"
+    local gif="$2"
+    local flag="$3"
+    local exact_frames="$4"
+    "$BGIFSICLE" "$flag" "$gif" -o "$tmp/b.opt.gif"
+    "$GIFSICLE" --info "$tmp/b.opt.gif" > "$tmp/b.opt.info"
+    if err="$(verify_pixels_and_timing "$gif" "$tmp/b.opt.gif" "$exact_frames")"; then
+        echo "PASS  [$label $flag] pixel-exact & timing-exact ($(wc -c < "$tmp/b.opt.gif") bytes)"
         pass=$((pass + 1))
     else
-        echo "FAIL  [$label] output differs in gifsicle --info:"
-        cat "$tmp/diff.txt"
+        echo "FAIL  [$label $flag] $err"
         fail=$((fail + 1))
     fi
 }
@@ -75,13 +328,23 @@ for gif in "${gifs[@]}"; do
     check_roundtrip "$name --no-comments -c hello" --no-comments -c "hello" "$gif"
     check_roundtrip "$name #0" "$gif" '#0'
     check_roundtrip "$name #-1" "$gif" '#-1'
-    for flag in -U -O1 -O2 -O3; do
-        "$BGIFSICLE" "$flag" "$gif" -o "$tmp/b.opt.gif"
-        "$GIFSICLE" --info "$tmp/b.opt.gif" > "$tmp/b.opt.info"
-        echo "PASS  [$name $flag] output validates in gifsicle --info ($(wc -c < "$tmp/b.opt.gif") bytes)"
-        pass=$((pass + 1))
-    done
+    check_opt_exact "$name" "$gif" -U 1
+    check_opt_exact "$name" "$gif" -O1 0
+    check_opt_exact "$name" "$gif" -O2 0
+    check_opt_exact "$name" "$gif" -O3 0
 done
+
+if [[ -f "$FIXTURES_DIR/basic_meta.gif" ]]; then
+    "$BGIFSICLE" "$FIXTURES_DIR/basic_meta.gif" -n renamed '#1' -o "$tmp/b.rn1.gif"
+    if "$GIFSICLE" --info "$tmp/b.rn1.gif" | grep -q '  + image #0 #renamed '; then
+        echo "PASS  [basic_meta.gif -n renamed #1] preserves positional frame name"
+        pass=$((pass + 1))
+    else
+        echo "FAIL  [basic_meta.gif -n renamed #1] missing #renamed on frame #0"
+        "$GIFSICLE" --info "$tmp/b.rn1.gif"
+        fail=$((fail + 1))
+    fi
+fi
 
 if [[ ${#gifs[@]} -ge 2 ]]; then
     check_roundtrip "merge first two" "${gifs[0]}" "${gifs[1]}"

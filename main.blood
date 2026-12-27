@@ -176,6 +176,7 @@ priv fn run_explode(decoded: [gif.GifFile], specs: [cli.InputSpec], action_gifs:
                     path: path.clone(),
                     frame_specs: if !opts.actions.is_empty() { specs[i].frame_specs.clone() } else { [] },
                     name: specs[i].name.clone(),
+                    frame_names: if !opts.actions.is_empty() { specs[i].frame_names.clone() } else { [] },
                 }]
                 let base = cli.apply_ops_with_actions(decoded[i..(i + 1)], single_spec, action_gifs, opts)?
                 let src = if opts.optimize == .Unoptimize { gif.unoptimize_gif(base)? } else { base }
@@ -234,7 +235,7 @@ priv fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
 
     let info_only = opts.info_count == 1
     let inputs_spec: Vec<cli.InputSpec> = if opts.inputs.is_empty() {
-        [cli.InputSpec { path: "-", frame_specs: [], name: .None }]
+        [cli.InputSpec { path: "-", frame_specs: [], name: .None, frame_names: [] }]
     } else {
         opts.inputs
     }

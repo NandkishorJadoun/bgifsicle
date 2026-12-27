@@ -15,6 +15,7 @@ pub struct InputSpec {
     pub path: str // "-" means stdin
     pub frame_specs: Vec<FrameSpec>
     pub name: Option<str>
+    pub frame_names: Vec<Option<str>>
 }
 
 pub enum FrameAction {
@@ -350,12 +351,13 @@ priv fn parse_loopcount_val(s: str) -> bgifsicle.gif.LoopCount fails { CliError 
 
 priv fn add_frame_spec_to(mut list: Vec<InputSpec>, spec: FrameSpec, mut pending_name: Option<str>) {
     if list.is_empty() {
-        list.push(InputSpec { path: "-", frame_specs: [spec.clone()], name: pending_name })
-        pending_name = .None
+        list.push(InputSpec { path: "-", frame_specs: [spec.clone()], name: .None, frame_names: [pending_name] })
     } else {
         let last_idx = list.len() - 1
         list[last_idx].frame_specs.push(spec.clone())
+        list[last_idx].frame_names.push(pending_name.clone())
     }
+    pending_name = .None
 }
 
 priv fn flush_action(
@@ -615,9 +617,9 @@ pub fn parse_args(args: [str]) -> Options fails { CliError } {
             let new_spec = match hash_opt {
                 .Some(pos) => {
                     let spec = parse_frame_spec(arg[(pos + 1)..arg.len()].clone())?
-                    InputSpec { path: arg[0..pos].clone(), frame_specs: [spec], name: nm }
+                    InputSpec { path: arg[0..pos].clone(), frame_specs: [spec], name: .None, frame_names: [nm] }
                 },
-                .None => InputSpec { path: arg.clone(), frame_specs: [], name: nm },
+                .None => InputSpec { path: arg.clone(), frame_specs: [], name: nm, frame_names: [] },
             }
             if active_action == 1 {
                 flush_action(mut opts, mut active_action, mut action_targets, mut action_inputs)?
@@ -671,7 +673,7 @@ Options:
   -O[LEVEL], --optimize[=LEVEL] Optimize GIF (0, 1, 2, 3; default 1)
   -Okeep-empty                  Keep empty/identical frames when optimizing
       --no-optimize             Disable optimization (-O0)
-      --conserve-memory         Use rolling canvas memory (default)
+      --conserve-memory         Accepted for compatibility (no-op)
   -h, --help                    Print this message and exit
       --version                 Print version number and exit
 
@@ -848,4 +850,25 @@ test "parse_args optimize and unoptimize flags" {
     assert (try parse_args(["-O20", "a.gif"])).is_err()
     assert (try parse_args(["--optimize=", "a.gif"])).is_err()
     assert (parse_frame_spec("-hero")?) == .Name("-hero")
+}
+
+test "parse_args attaches positional -n to frame specs" {
+    let opts = parse_args(["a.gif", "-n", "renamed", "#1"])?
+    assert opts.inputs.len() == 1
+    assert opts.inputs[0].name.is_none()
+    assert opts.inputs[0].frame_specs == [.Index(1)]
+    assert opts.inputs[0].frame_names == [.Some("renamed")]
+
+    let opts2 = parse_args(["a.gif", "#0", "-n", "second", "#1"])?
+    assert opts2.inputs[0].frame_specs == [.Index(0), .Index(1)]
+    assert opts2.inputs[0].frame_names == [.None, .Some("second")]
+
+    let opts3 = parse_args(["-n", "first", "a.gif", "#0", "#1"])?
+    assert opts3.inputs[0].name == .Some("first")
+    assert opts3.inputs[0].frame_names == [.None, .None]
+
+    let opts4 = parse_args(["-n", "inline", "a.gif#2"])?
+    assert opts4.inputs[0].name.is_none()
+    assert opts4.inputs[0].frame_specs == [.Index(2)]
+    assert opts4.inputs[0].frame_names == [.Some("inline")]
 }

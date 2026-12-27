@@ -234,6 +234,36 @@ priv fn expand_bounds(fw_val: u16, fh_val: u16, left: u16, top: u16, mut max_w: 
     if fh > max_h { max_h = fh }
 }
 
+priv fn select_frames_with_names(
+    specs: [FrameSpec],
+    frame_names: [Option<str>],
+    frames: [bgifsicle.gif.Frame],
+    pending_name: Option<str>,
+) -> Vec<(u64, Option<str>)> fails { CliError } {
+    if specs.is_empty() {
+        let out: Vec<(u64, Option<str>)> = Vec.with_capacity<(u64, Option<str>)>(frames.len())
+        for i in 0..frames.len() {
+            out.push((i, if i == 0 { pending_name } else { .None }))
+        }
+        return out
+    }
+    let out: Vec<(u64, Option<str>)> = []
+    for si in 0..specs.len() {
+        let matched = select_frame_indices_for_gif([specs[si].clone()], frames)?
+        let nm: Option<str> = if si < frame_names.len() && frame_names[si].is_some() {
+            frame_names[si]
+        } else if si == 0 {
+            pending_name
+        } else {
+            .None
+        }
+        for mi in 0..matched.len() {
+            out.push((matched[mi], if mi == 0 { nm.clone() } else { .None }))
+        }
+    }
+    out
+}
+
 priv fn collect_frames_from_inputs(
     inputs: [bgifsicle.gif.GifFile],
     specs: [InputSpec],
@@ -252,12 +282,13 @@ priv fn collect_frames_from_inputs(
             out_version = .V89a
         }
         let fspecs: [FrameSpec] = if idx < specs.len() { specs[idx].frame_specs.view_of() } else { [] }
+        let fnames: [Option<str>] = if idx < specs.len() { specs[idx].frame_names.view_of() } else { [] }
         let pending_name: Option<str> = if idx < specs.len() { specs[idx].name } else { .None }
-        let selected = select_frame_indices_for_gif(fspecs, g.frames.view_of())?
+        let selected = select_frames_with_names(fspecs, fnames, g.frames.view_of(), pending_name)?
         let same_gct = (is_base && idx == 0) || bgifsicle.gif.color_tables_equal_opt(g.screen.global_color_table, out_gct)
 
-        let first_frame = true
-        for fi in selected {
+        for entry in selected {
+            let (fi, frame_name) = entry
             let frame = bgifsicle.gif.clone_frame(g.frames[fi])
             if frame.local_color_table.is_none() && !same_gct {
                 if g.screen.global_color_table is .Some(gct) {
@@ -266,11 +297,8 @@ priv fn collect_frames_from_inputs(
                 }
             }
             apply_frame_edits(mut frame, out_gct, opts)?
-            if first_frame {
-                if pending_name is .Some(nm) {
-                    set_frame_name(mut frame, nm)
-                }
-                first_frame = false
+            if frame_name is .Some(nm) {
+                set_frame_name(mut frame, nm)
             }
             expand_bounds(frame.width, frame.height, frame.left, frame.top, mut max_w, mut max_h)
             result.push(frame)
@@ -494,4 +522,28 @@ test "select_frame_indices_for_gif resolves indices, ranges, and names" {
     assert (select_frame_indices_for_gif([.Name("mid")], frames)?) == [2u64]
     assert (try select_frame_indices_for_gif([.Name("missing")], frames)).is_err()
     assert (try select_frame_indices_for_gif([.Index(10)], frames)).is_err()
+}
+
+test "apply_ops_with_actions applies positional frame names" {
+    let g = bgifsicle.gif.GifFile {
+        version: .V89a,
+        screen: bgifsicle.gif.ScreenDescriptor {
+            width: 1u16, height: 1u16, color_resolution: 1u8, sorted: false,
+            bg_color_index: 0u8, pixel_aspect_ratio: 0u8, global_color_table: .None,
+        },
+        loop_count: .None,
+        frames: [dummy_frame(.Some("hero")), dummy_frame(.None)],
+        trailing_extensions: [],
+    }
+    let gs: Vec<bgifsicle.gif.GifFile> = [g]
+    let opts = parse_args(["a.gif", "-n", "renamed", "#1"])?
+    let out = apply_ops_with_actions(gs.view_of(), opts.inputs.view_of(), [], opts)?
+    assert out.frames.len() == 1
+    assert out.frames[0].name() == .Some("renamed")
+
+    let opts2 = parse_args(["a.gif", "#0", "-n", "second", "#1"])?
+    let out2 = apply_ops_with_actions(gs.view_of(), opts2.inputs.view_of(), [], opts2)?
+    assert out2.frames.len() == 2
+    assert out2.frames[0].name() == .Some("hero")
+    assert out2.frames[1].name() == .Some("second")
 }

@@ -1096,6 +1096,10 @@ priv fn unoptimize_gif_inner(gif: GifFile, indexed: bool) -> GifFile fails { Gif
             ), ht)
         } else {
             let ht = has_transparent_pixel(cur_canvas.view_of())
+            let limit: u64 = if ht { 255u64 } else { 256u64 }
+            if !has_at_most_opaque_colors(cur_canvas.view_of(), limit) {
+                return clone_gif_file(gif)
+            }
             (encode_sub_rect_candidate(
                 cur_canvas.view_of(), 0u16, 0u16, gif.screen.width, gif.screen.height,
                 ct, out_gct, gce.transparent_index, gce.delay_cs, if ht { 2u8 } else { 0u8 }, gce.user_input,
@@ -1219,28 +1223,49 @@ priv fn select_best_subrect_frame(
     level: u8,
     can_use_orig: bool,
     mut enc_scratch: LzwEncodeScratch,
-) -> Frame fails { GifError } {
+) -> Option<Frame> fails { GifError } {
     let (raw_rect, _) = extract_rect_pixels(cur_canvas, base_canvas, sw, x0, y0, bw, bh, false)
     let raw_limit: u64 = if has_transparent_pixel(raw_rect.view_of()) { 255u64 } else { 256u64 }
     let raw_fits_256 = has_at_most_opaque_colors(raw_rect.view_of(), raw_limit)
+    let max_shrink: u8 = if level >= 3 { 2u8 } else if level == 2 { 1u8 } else { 0u8 }
 
-    if can_use_orig && !raw_fits_256 {
-        let orig_cand = copy_frame_with_gce(frame, 1u8, gce.user_input, gce.transparent_index, gce.delay_cs)
-        if level >= 2 && !frame.interlaced {
-            if ct is .Some(fct) {
-                if try_self_masked_lct(
-                    frame, indices, fct, base_canvas, sw, sh,
-                    gce.user_input, gce.transparent_index, gce.delay_cs, mut enc_scratch,
-                )? is .Some(mc) {
-                    return pick_smaller_frame(move orig_cand, move mc)
+    if !raw_fits_256 {
+        if can_use_orig {
+            let orig_cand = copy_frame_with_gce(frame, 1u8, gce.user_input, gce.transparent_index, gce.delay_cs)
+            if level >= 2 && !frame.interlaced {
+                if ct is .Some(fct) {
+                    if try_self_masked_lct(
+                        frame, indices, fct, base_canvas, sw, sh,
+                        gce.user_input, gce.transparent_index, gce.delay_cs, mut enc_scratch,
+                    )? is .Some(mc) {
+                        return .Some(pick_smaller_frame(move orig_cand, move mc))
+                    }
                 }
             }
+            return .Some(orig_cand)
         }
-        return orig_cand
+        let (masked_rect, any_masked) = extract_rect_pixels(cur_canvas, base_canvas, sw, x0, y0, bw, bh, true)
+        if any_masked && has_at_most_opaque_colors(masked_rect.view_of(), 255u64) {
+            let (mask_ct, mask_idx, mask_ti) = build_palette_and_indices(masked_rect.view_of(), ct, gce.transparent_index)
+            let best_sz: u64 = 18446744073709551615u64
+            let best_lct: Option<ColorTable> = .None
+            let best_ti: Option<u8> = .None
+            let best_min_cs: u8 = 2u8
+            let best_sub: Vec<u8> = []
+            let _ = pick_best_from_palette(
+                mask_ct, mask_idx.view_of(), mask_ti, out_gct, max_shrink,
+                mut best_sz, mut best_lct, mut best_ti, mut best_min_cs, mut best_sub, mut enc_scratch,
+            )?
+            return .Some(make_frame(
+                x0.to_u16(), y0.to_u16(), bw.to_u16(), bh.to_u16(), false, false,
+                move best_lct, make_gce_opt(gce.delay_cs, 1u8, gce.user_input, best_ti),
+                frame.leading_extensions.view_of(), best_min_cs, move best_sub,
+            ))
+        }
+        return .None
     }
 
     let (raw_ct, raw_idx, raw_ti) = build_palette_and_indices(raw_rect.view_of(), ct, gce.transparent_index)
-    let max_shrink: u8 = if level >= 3 { 2u8 } else if level == 2 { 1u8 } else { 0u8 }
     let best_sz: u64 = 18446744073709551615u64
     let best_lct: Option<ColorTable> = .None
     let best_ti: Option<u8> = .None
@@ -1268,14 +1293,14 @@ priv fn select_best_subrect_frame(
             .None => 0u64,
         }
         if 8u64 + orig_lct_sz + frame.image_data.raw_sub_blocks.len() < best_sz {
-            return copy_frame_with_gce(frame, 1u8, gce.user_input, gce.transparent_index, gce.delay_cs)
+            return .Some(copy_frame_with_gce(frame, 1u8, gce.user_input, gce.transparent_index, gce.delay_cs))
         }
     }
-    make_frame(
+    .Some(make_frame(
         x0.to_u16(), y0.to_u16(), bw.to_u16(), bh.to_u16(), false, false,
         move best_lct, make_gce_opt(gce.delay_cs, 1u8, gce.user_input, best_ti),
         frame.leading_extensions.view_of(), best_min_cs, move best_sub,
-    )
+    ))
 }
 
 priv fn can_merge_empty(out_frames: [Frame], frame: Frame, gce: GraphicControlExt, keep_empty: bool, upgraded_prev: bool) -> bool {
@@ -1541,6 +1566,10 @@ pub fn optimize_gif(gif: GifFile, level: u8, keep_empty: bool) -> GifFile fails 
                 set_frame_disposal(mut out_frames[li], 2u8)
                 cleared
             } else {
+                let prev_limit: u64 = if has_transparent_pixel(out_prev.view_of()) { 255u64 } else { 256u64 }
+                if !has_at_most_opaque_colors(out_prev.view_of(), prev_limit) {
+                    return clone_gif_file(gif)
+                }
                 let lgce = gce_or_default(lf.gce, 2u8)
                 let prev_ct = active_color_table(lf, out_gct)
                 out_frames[li] = encode_sub_rect_candidate(
@@ -1576,12 +1605,14 @@ pub fn optimize_gif(gif: GifFile, level: u8, keep_empty: bool) -> GifFile fails 
                 out_eq_orig = out_eq_orig && !upgraded_prev && gce.disposal <= 1u8
             },
             .Some((x0, y0, bw, bh)) => {
-                let best_frame = select_best_subrect_frame(
+                let .Some(best_frame) = select_best_subrect_frame(
                     frame, indices, ct, out_gct,
                     cur_canvas.view_of(), base_canvas.view_of(), sw, sh,
                     x0, y0, bw, bh, gce, level,
                     out_eq_orig && !upgraded_prev, mut enc_scratch,
-                )?
+                )? else {
+                    return clone_gif_file(gif)
+                }
                 out_frames.push(best_frame)
                 out_prev = cur_canvas
                 out_eq_orig = gce.disposal <= 1u8
@@ -1845,6 +1876,7 @@ test "optimize handles uncovered clear rect after disposal=2 (bug #1)" {
         ],
         trailing_extensions: [],
     }
+    assert_canvases_equal(g, unoptimize_gif(g)?)?
     assert_canvases_equal(g, optimize_gif(g, 1u8, false)?)?
     assert_canvases_equal(g, optimize_gif(g, 2u8, false)?)?
     assert_canvases_equal(g, optimize_gif(g, 3u8, false)?)?
@@ -1908,4 +1940,71 @@ test "optimize keeps (0,0) intact on non-merged 1x1 dummy frame (bug #3)" {
     assert_canvases_equal(g, optimize_gif(g, 1u8, false)?)?
     assert_canvases_equal(g, optimize_gif(g, 2u8, true)?)?
     assert_canvases_equal(g, optimize_gif(g, 3u8, true)?)?
+}
+
+test "optimize stays lossless on multi-LCT >256 colors after disposal=2" {
+    let cols0: Vec<Rgb> = Vec.with_capacity<Rgb>(256)
+    for i in 0..200u64 { cols0.push(Rgb { r: i.to_u8(), g: 0u8, b: 0u8 }) }
+    while cols0.len() < 256 { cols0.push(Rgb { r: 0u8, g: 0u8, b: 0u8 }) }
+    let lct0 = ColorTable { colors: cols0 }
+
+    let lct1 = ColorTable {
+        colors: [Rgb { r: 255u8, g: 255u8, b: 255u8 }, Rgb { r: 0u8, g: 0u8, b: 0u8 }],
+    }
+
+    let cols2: Vec<Rgb> = Vec.with_capacity<Rgb>(256)
+    for i in 1..151u64 { cols2.push(Rgb { r: 0u8, g: i.to_u8(), b: 0u8 }) }
+    while cols2.len() < 256 { cols2.push(Rgb { r: 0u8, g: 0u8, b: 0u8 }) }
+    let lct2 = ColorTable { colors: cols2 }
+
+    let f0_px: Vec<u8> = Vec.with_capacity<u8>(400)
+    for i in 0..400u64 { f0_px.push((i % 200u64).to_u8()) }
+    let f2_px: Vec<u8> = Vec.filled<u8>(400, 255u8)
+    f2_px[0] = 0u8
+    f2_px[399] = 149u8
+    for i in 0..150u64 { f2_px[200 + i] = i.to_u8() }
+
+    let g = GifFile {
+        version: .V89a,
+        screen: ScreenDescriptor {
+            width: 20u16, height: 20u16, color_resolution: 7u8, sorted: false,
+            bg_color_index: 0u8, pixel_aspect_ratio: 0u8, global_color_table: .None,
+        },
+        loop_count: .None,
+        frames: [
+            make_test_frame(0u16, 0u16, 20u16, 20u16, f0_px, 5u16, 1u8, .None, .Some(clone_color_table(lct0)))?,
+            make_test_frame(10u16, 10u16, 1u16, 1u16, [0u8], 5u16, 2u8, .None, .Some(clone_color_table(lct1)))?,
+            make_test_frame(0u16, 0u16, 20u16, 20u16, f2_px, 5u16, 1u8, .Some(255u8), .Some(lct2))?,
+        ],
+        trailing_extensions: [],
+    }
+    assert_canvases_equal(g, unoptimize_gif(g)?)?
+    assert_canvases_equal(g, optimize_gif(g, 1u8, false)?)?
+    assert_canvases_equal(g, optimize_gif(g, 2u8, false)?)?
+    assert_canvases_equal(g, optimize_gif(g, 3u8, false)?)?
+
+    // Also cover case where even masked changed pixels exceed 255 opaque colors
+    let cols2b: Vec<Rgb> = Vec.with_capacity<Rgb>(256)
+    for i in 0..256u64 { cols2b.push(Rgb { r: 0u8, g: i.to_u8(), b: 128u8 }) }
+    let lct2b = ColorTable { colors: cols2b }
+    let f2b_px: Vec<u8> = Vec.with_capacity<u8>(400)
+    for i in 0..400u64 { f2b_px.push((i % 256u64).to_u8()) }
+    // Frame 2b has 256 unique changed colors plus pixel (10,10) restored to transparent by f1 disposal=2 -> 257 colors if masked
+    let g2 = GifFile {
+        version: .V89a,
+        screen: ScreenDescriptor {
+            width: 20u16, height: 20u16, color_resolution: 7u8, sorted: false,
+            bg_color_index: 0u8, pixel_aspect_ratio: 0u8, global_color_table: .None,
+        },
+        loop_count: .None,
+        frames: [
+            make_test_frame(0u16, 0u16, 20u16, 20u16, f0_px, 5u16, 1u8, .None, .Some(lct0))?,
+            make_test_frame(10u16, 10u16, 1u16, 1u16, [0u8], 5u16, 2u8, .None, .Some(lct1))?,
+            make_test_frame(0u16, 0u16, 20u16, 20u16, f2b_px, 5u16, 1u8, .None, .Some(lct2b))?,
+        ],
+        trailing_extensions: [],
+    }
+    assert_canvases_equal(g2, optimize_gif(g2, 1u8, false)?)?
+    assert_canvases_equal(g2, optimize_gif(g2, 2u8, false)?)?
+    assert_canvases_equal(g2, optimize_gif(g2, 3u8, false)?)?
 }
