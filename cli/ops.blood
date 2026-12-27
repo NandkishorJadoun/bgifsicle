@@ -85,23 +85,23 @@ priv fn set_frame_name(mut frame: bgifsicle.gif.Frame, name: str) {
     frame.leading_extensions = kept
 }
 
-priv fn should_keep_extension(ext: bgifsicle.gif.ExtensionBlock, opts: Options) -> bool {
-    if opts.clear_comments && ext.is_comment() {
+priv fn should_keep_extension(ext: bgifsicle.gif.ExtensionBlock, edits: FrameEdits) -> bool {
+    if edits.clear_comments && ext.is_comment() {
         return false
     }
-    if opts.clear_names && ext.is_name() {
+    if edits.clear_names && ext.is_name() {
         return false
     }
-    if opts.clear_extensions && !ext.is_comment() && !ext.is_name() {
+    if edits.clear_extensions && !ext.is_comment() && !ext.is_name() {
         return false
     }
     true
 }
 
-priv fn filter_extensions(exts: [bgifsicle.gif.ExtensionBlock], opts: Options) -> Vec<bgifsicle.gif.ExtensionBlock> {
+priv fn filter_extensions(exts: [bgifsicle.gif.ExtensionBlock], edits: FrameEdits) -> Vec<bgifsicle.gif.ExtensionBlock> {
     let out: Vec<bgifsicle.gif.ExtensionBlock> = []
     for e in exts {
-        if should_keep_extension(e, opts) {
+        if should_keep_extension(e, edits) {
             out.push(bgifsicle.gif.clone_extension(e))
         }
     }
@@ -124,23 +124,23 @@ priv fn resolve_color_in_table(ct: bgifsicle.gif.ColorTable, spec: ColorSpec, la
     }
 }
 
-priv fn apply_frame_edits(mut frame: bgifsicle.gif.Frame, gct: Option<bgifsicle.gif.ColorTable>, opts: Options) fails { CliError } {
-    if opts.clear_comments || opts.clear_extensions || opts.clear_names {
-        frame.leading_extensions = filter_extensions(frame.leading_extensions, opts)
+priv fn apply_frame_edits(mut frame: bgifsicle.gif.Frame, gct: Option<bgifsicle.gif.ColorTable>, edits: FrameEdits) fails { CliError } {
+    if edits.clear_comments || edits.clear_extensions || edits.clear_names {
+        frame.leading_extensions = filter_extensions(frame.leading_extensions, edits)
     }
 
-    if opts.position_x is .Some(px) {
+    if edits.position_x is .Some(px) {
         frame.left = px
     }
-    if opts.position_y is .Some(py) {
+    if edits.position_y is .Some(py) {
         frame.top = py
     }
 
-    let need_gce = opts.delay_cs.is_some()
-        || opts.disposal.is_some()
-        || (opts.set_transparent && opts.transparent.is_some())
+    let need_gce = edits.delay_cs.is_some()
+        || edits.disposal.is_some()
+        || (edits.set_transparent && edits.transparent.is_some())
 
-    if need_gce || opts.set_transparent {
+    if need_gce || edits.set_transparent {
         let base: Option<bgifsicle.gif.GraphicControlExt> = match frame.gce {
             .Some(existing) => .Some(existing),
             .None => if need_gce {
@@ -155,10 +155,10 @@ priv fn apply_frame_edits(mut frame: bgifsicle.gif.Frame, gct: Option<bgifsicle.
             },
         }
         if base is .Some(gce) {
-            let new_delay = opts.delay_cs ?? gce.delay_cs
-            let new_disposal = opts.disposal ?? gce.disposal
-            let new_trans: Option<u8> = if opts.set_transparent {
-                match opts.transparent {
+            let new_delay = edits.delay_cs ?? gce.delay_cs
+            let new_disposal = edits.disposal ?? gce.disposal
+            let new_trans: Option<u8> = if edits.set_transparent {
+                match edits.transparent {
                     .None => .None,
                     .Some(cspec) => match frame.local_color_table {
                         .Some(lct) => .Some(resolve_color_in_table(lct, cspec, "transparent")?),
@@ -204,24 +204,23 @@ priv fn resolve_screen_and_bg(max_w: u16, max_h: u16, base_bg: u8, out_gct: Opti
     (final_w, final_h, final_bg)
 }
 
-priv fn prepend_comments(mut out_frames: Vec<bgifsicle.gif.Frame>, mut out_trailing: Vec<bgifsicle.gif.ExtensionBlock>, opts: Options) {
-    if opts.add_comments.is_empty() {
+priv fn prepend_frame_comments(mut frame: bgifsicle.gif.Frame, comments: [str]) {
+    if comments.is_empty() {
         return
     }
-    let new_comments: Vec<bgifsicle.gif.ExtensionBlock> = []
-    for c in opts.add_comments {
-        new_comments.push(bgifsicle.gif.make_text_extension(0xFEu8, c))
+    let combined: Vec<bgifsicle.gif.ExtensionBlock> = Vec.with_capacity<bgifsicle.gif.ExtensionBlock>(comments.len() + frame.leading_extensions.len())
+    for c in comments {
+        combined.push(bgifsicle.gif.make_text_extension(0xFEu8, c))
     }
-    if !out_frames.is_empty() {
-        let combined: Vec<bgifsicle.gif.ExtensionBlock> = new_comments
-        for existing in out_frames[0].leading_extensions {
-            combined.push(bgifsicle.gif.clone_extension(existing))
-        }
-        out_frames[0].leading_extensions = combined
-    } else {
-        for nc in move new_comments {
-            out_trailing.push(move nc)
-        }
+    for existing in frame.leading_extensions {
+        combined.push(bgifsicle.gif.clone_extension(existing))
+    }
+    frame.leading_extensions = combined
+}
+
+priv fn prepend_trailing_comments(mut out_trailing: Vec<bgifsicle.gif.ExtensionBlock>, comments: [str]) {
+    for c in comments {
+        out_trailing.push(bgifsicle.gif.make_text_extension(0xFEu8, c))
     }
 }
 
@@ -234,34 +233,97 @@ priv fn expand_bounds(fw_val: u16, fh_val: u16, left: u16, top: u16, mut max_w: 
     if fh > max_h { max_h = fh }
 }
 
-priv fn select_frames_with_names(
-    specs: [FrameSpec],
-    frame_names: [Option<str>],
+priv struct SelectedFrame {
+    fi: u64
+    name: Option<str>
+    edits: FrameEdits
+    comments: Vec<str>
+}
+
+priv fn select_frames_with_edits(
+    specs: [InputSpec],
+    spec_idx: u64,
     frames: [bgifsicle.gif.Frame],
-    pending_name: Option<str>,
-) -> Vec<(u64, Option<str>)> fails { CliError } {
-    if specs.is_empty() {
-        let out: Vec<(u64, Option<str>)> = Vec.with_capacity<(u64, Option<str>)>(frames.len())
+    fallback_edits: FrameEdits,
+) -> Vec<SelectedFrame> fails { CliError } {
+    if spec_idx >= specs.len() {
+        let out: Vec<SelectedFrame> = Vec.with_capacity<SelectedFrame>(frames.len())
         for i in 0..frames.len() {
-            out.push((i, if i == 0 { pending_name } else { .None }))
+            out.push(SelectedFrame {
+                fi: i,
+                name: .None,
+                edits: fallback_edits,
+                comments: [],
+            })
         }
         return out
     }
-    let out: Vec<(u64, Option<str>)> = []
-    for si in 0..specs.len() {
-        let matched = select_frame_indices_for_gif([specs[si].clone()], frames)?
-        let nm: Option<str> = if si < frame_names.len() && frame_names[si].is_some() {
-            frame_names[si]
+    let sp = specs[spec_idx]
+    let base_edits = sp.edits
+    let fspecs = sp.frame_specs.view_of()
+    if fspecs.is_empty() {
+        let out: Vec<SelectedFrame> = Vec.with_capacity<SelectedFrame>(frames.len())
+        for i in 0..frames.len() {
+            out.push(SelectedFrame {
+                fi: i,
+                name: if i == 0 { sp.name.clone() } else { .None },
+                edits: base_edits,
+                comments: if i == 0 { clone_strs(sp.comments.view_of()) } else { [] },
+            })
+        }
+        return out
+    }
+    let fnames = sp.frame_names.view_of()
+    let fedits = sp.frame_edits.view_of()
+    let fcomments = sp.frame_comments.view_of()
+    let out: Vec<SelectedFrame> = []
+    for si in 0..fspecs.len() {
+        let matched = select_frame_indices_for_gif([fspecs[si].clone()], frames)?
+        let nm: Option<str> = if si < fnames.len() && fnames[si].is_some() {
+            fnames[si]
         } else if si == 0 {
-            pending_name
+            sp.name
         } else {
             .None
         }
+        let ed: FrameEdits = if si < fedits.len() {
+            fedits[si] ?? base_edits
+        } else {
+            base_edits
+        }
+        let cm: [str] = if si < fcomments.len() && !fcomments[si].is_empty() {
+            fcomments[si].view_of()
+        } else if si == 0 {
+            sp.comments.view_of()
+        } else {
+            []
+        }
         for mi in 0..matched.len() {
-            out.push((matched[mi], if mi == 0 { nm.clone() } else { .None }))
+            out.push(SelectedFrame {
+                fi: matched[mi],
+                name: if mi == 0 { nm.clone() } else { .None },
+                edits: ed,
+                comments: if mi == 0 { clone_strs(cm) } else { [] },
+            })
         }
     }
     out
+}
+
+priv fn effective_trailing_edits(specs: [InputSpec], spec_idx: u64, fallback: FrameEdits) -> FrameEdits {
+    if spec_idx >= specs.len() {
+        return fallback
+    }
+    let sp = specs[spec_idx]
+    let te = sp.edits
+    for fe_opt in sp.frame_edits {
+        if fe_opt is .Some(fe) {
+            if fe.clear_comments { te.clear_comments = true }
+            if fe.clear_extensions { te.clear_extensions = true }
+            if fe.clear_names { te.clear_names = true }
+        }
+    }
+    te
 }
 
 priv fn collect_frames_from_inputs(
@@ -281,24 +343,23 @@ priv fn collect_frames_from_inputs(
         if g.version == .V89a {
             out_version = .V89a
         }
-        let fspecs: [FrameSpec] = if idx < specs.len() { specs[idx].frame_specs.view_of() } else { [] }
-        let fnames: [Option<str>] = if idx < specs.len() { specs[idx].frame_names.view_of() } else { [] }
-        let pending_name: Option<str> = if idx < specs.len() { specs[idx].name } else { .None }
-        let selected = select_frames_with_names(fspecs, fnames, g.frames.view_of(), pending_name)?
+        let selected = select_frames_with_edits(specs, idx, g.frames.view_of(), opts.edits)?
         let same_gct = (is_base && idx == 0) || bgifsicle.gif.color_tables_equal_opt(g.screen.global_color_table, out_gct)
 
         for entry in selected {
-            let (fi, frame_name) = entry
-            let frame = bgifsicle.gif.clone_frame(g.frames[fi])
+            let frame = bgifsicle.gif.clone_frame(g.frames[entry.fi])
             if frame.local_color_table.is_none() && !same_gct {
                 if g.screen.global_color_table is .Some(gct) {
                     frame.local_color_table = .Some(bgifsicle.gif.clone_color_table(gct))
                     frame.sorted = g.screen.sorted
                 }
             }
-            apply_frame_edits(mut frame, out_gct, opts)?
-            if frame_name is .Some(nm) {
+            apply_frame_edits(mut frame, out_gct, entry.edits)?
+            if entry.name is .Some(nm) {
                 set_frame_name(mut frame, nm)
+            }
+            if !entry.comments.is_empty() {
+                prepend_frame_comments(mut frame, entry.comments.view_of())
             }
             expand_bounds(frame.width, frame.height, frame.left, frame.top, mut max_w, mut max_h)
             result.push(frame)
@@ -307,8 +368,9 @@ priv fn collect_frames_from_inputs(
         if g.screen.width > max_w { max_w = g.screen.width }
         if g.screen.height > max_h { max_h = g.screen.height }
 
+        let te = effective_trailing_edits(specs, idx, opts.edits)
         for ext in g.trailing_extensions {
-            if should_keep_extension(ext, opts) {
+            if should_keep_extension(ext, te) {
                 out_trailing.push(bgifsicle.gif.clone_extension(ext))
             }
         }
@@ -418,7 +480,9 @@ priv fn finalize_gif(
     max_h: u16,
     opts: Options,
 ) -> bgifsicle.gif.GifFile fails { CliError } {
-    prepend_comments(mut out_frames, mut out_trailing, opts)
+    if out_frames.is_empty() && !opts.pending_comments.is_empty() {
+        prepend_trailing_comments(mut out_trailing, opts.pending_comments.view_of())
+    }
     let (final_w, final_h, final_bg) = resolve_screen_and_bg(max_w, max_h, base_screen.bg_color_index, out_gct, opts)?
     bgifsicle.gif.GifFile {
         version,
@@ -474,16 +538,19 @@ pub fn apply_ops_with_actions(
 
 /// Extracts a single frame into a standalone GifFile for `--explode`, preserving
 /// logical screen dimensions and loop count while applying metadata edits.
-pub fn apply_single_frame(g: bgifsicle.gif.GifFile, frame_index: u64, opts: Options) -> bgifsicle.gif.GifFile fails { CliError } {
+pub fn apply_single_frame(g: bgifsicle.gif.GifFile, frame_index: u64, edits: FrameEdits, comments: [str], opts: Options) -> bgifsicle.gif.GifFile fails { CliError } {
     let out_gct = bgifsicle.gif.clone_color_table_opt(g.screen.global_color_table)
     let out_loop: bgifsicle.gif.LoopCount = if opts.set_loop { opts.loop_count } else { g.loop_count }
     let frame = bgifsicle.gif.clone_frame(g.frames[frame_index])
-    apply_frame_edits(mut frame, out_gct, opts)?
+    apply_frame_edits(mut frame, out_gct, edits)?
+    if !comments.is_empty() {
+        prepend_frame_comments(mut frame, comments)
+    }
     let max_w = g.screen.width
     let max_h = g.screen.height
     expand_bounds(frame.width, frame.height, frame.left, frame.top, mut max_w, mut max_h)
     let out_frames: Vec<bgifsicle.gif.Frame> = [frame]
-    let out_trailing = filter_extensions(g.trailing_extensions, opts)
+    let out_trailing = filter_extensions(g.trailing_extensions, edits)
     finalize_gif(g.version, g.screen, move out_gct, out_loop, move out_frames, move out_trailing, max_w, max_h, opts)?
 }
 
@@ -546,4 +613,12 @@ test "apply_ops_with_actions applies positional frame names" {
     assert out2.frames.len() == 2
     assert out2.frames[0].name() == .Some("hero")
     assert out2.frames[1].name() == .Some("second")
+
+    let opts3 = parse_args(["a.gif", "--no-comments", "-d", "10", "-c", "hi", "#0", "-d", "20", "-c", "bye", "#1"])?
+    let out3 = apply_ops_with_actions(gs.view_of(), opts3.inputs.view_of(), [], opts3)?
+    assert out3.frames.len() == 2
+    assert out3.frames[0].gce is .Some(g0) && g0.delay_cs == 10u16
+    assert out3.frames[1].gce is .Some(g1) && g1.delay_cs == 20u16
+    assert out3.frames[0].leading_extensions.len() >= 1 && out3.frames[0].leading_extensions[0].is_comment()
+    assert out3.frames[1].leading_extensions.len() == 1 && out3.frames[1].leading_extensions[0].is_comment()
 }

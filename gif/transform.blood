@@ -1,0 +1,535 @@
+namespace bgifsicle.gif
+
+/// Rectangle for `--crop X,Y+WxH` or `--crop X,Y-X2,Y2` (exclusive end).
+@derive(Copy, Eq)
+pub struct CropRect {
+    pub x: u64
+    pub y: u64
+    pub w: u64
+    pub h: u64
+}
+
+/// Resize / scale directive.
+@derive(Copy)
+pub enum ResizeSpec {
+    None,
+    Exact { width: u64, height: u64 },
+    Fit { width: u64, height: u64 },
+    Touch { width: u64, height: u64 },
+    Scale { sx: f64, sy: f64 },
+}
+
+/// Geometry transform pipeline options (`crop -> crop-transparency -> flip -> rotate -> resize`).
+@derive(Copy)
+pub struct TransformSpec {
+    pub crop: Option<CropRect>
+    pub crop_transparency: bool
+    pub flip_h: bool
+    pub flip_v: bool
+    pub rotate_deg: u16
+    pub resize: ResizeSpec
+}
+
+pub fn TransformSpec.default() -> TransformSpec {
+    TransformSpec {
+        crop: .None,
+        crop_transparency: false,
+        flip_h: false,
+        flip_v: false,
+        rotate_deg: 0u16,
+        resize: .None,
+    }
+}
+
+pub fn TransformSpec.is_empty(t: TransformSpec) -> bool {
+    let has_resize = match t.resize {
+        .None => false,
+        _ => true,
+    }
+    t.crop.is_none() && !t.crop_transparency && !t.flip_h && !t.flip_v && t.rotate_deg == 0u16 && !has_resize
+}
+
+priv fn round_pos_u64(v: f64) -> u64 {
+    let r = (v + 0.5).to_u64()
+    if r == 0u64 { 1u64 } else { r }
+}
+
+priv fn resolve_resize_dims(sw: u64, sh: u64, spec: ResizeSpec) -> (u64, u64) fails { GifError } {
+    if sw == 0u64 || sh == 0u64 {
+        fail .InvalidResize
+    }
+    match spec {
+        .None => (sw, sh),
+        .Exact { width, height } => {
+            if width == 0u64 && height == 0u64 {
+                fail .InvalidResize
+            }
+            let nw = if width == 0u64 {
+                round_pos_u64(sw.to_f64() * height.to_f64() / sh.to_f64())
+            } else {
+                width
+            }
+            let nh = if height == 0u64 {
+                round_pos_u64(sh.to_f64() * width.to_f64() / sw.to_f64())
+            } else {
+                height
+            }
+            (nw, nh)
+        },
+        .Fit { width, height } => {
+            if width == 0u64 || height == 0u64 {
+                fail .InvalidResize
+            }
+            if sw <= width && sh <= height {
+                (sw, sh)
+            } else {
+                let sx = width.to_f64() / sw.to_f64()
+                let sy = height.to_f64() / sh.to_f64()
+                let s = if sx < sy { sx } else { sy }
+                (round_pos_u64(sw.to_f64() * s), round_pos_u64(sh.to_f64() * s))
+            }
+        },
+        .Touch { width, height } => {
+            if width == 0u64 || height == 0u64 {
+                fail .InvalidResize
+            }
+            let sx = width.to_f64() / sw.to_f64()
+            let sy = height.to_f64() / sh.to_f64()
+            let s = if sx < sy { sx } else { sy }
+            (round_pos_u64(sw.to_f64() * s), round_pos_u64(sh.to_f64() * s))
+        },
+        .Scale { sx, sy } => {
+            if sx <= 0.0 || sy <= 0.0 || sx != sx || sy != sy {
+                fail .InvalidResize
+            }
+            (round_pos_u64(sw.to_f64() * sx), round_pos_u64(sh.to_f64() * sy))
+        },
+    }
+}
+
+priv fn crop_rgba(src: [u32], sw: u64, rect: CropRect) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity<u32>(rect.w * rect.h)
+    for dy in 0..rect.h {
+        let row = (rect.y + dy) * sw + rect.x
+        for dx in 0..rect.w {
+            out.push(src[row + dx])
+        }
+    }
+    out
+}
+
+priv fn union_opaque_bbox(frames: [RgbaFrame], sw: u64, sh: u64) -> Option<CropRect> {
+    let min_x = sw
+    let min_y = sh
+    let max_x: u64 = 0u64
+    let max_y: u64 = 0u64
+    let found = false
+    for rf in frames {
+        let px = rf.pixels.view_of()
+        for y in 0..sh {
+            let row = y * sw
+            for x in 0..sw {
+                if px[row + x] != TRANSPARENT_PX {
+                    if !found {
+                        min_x = x; max_x = x; min_y = y; max_y = y; found = true
+                    } else {
+                        if x < min_x { min_x = x }
+                        if x > max_x { max_x = x }
+                        if y < min_y { min_y = y }
+                        if y > max_y { max_y = y }
+                    }
+                }
+            }
+        }
+    }
+    if found {
+        .Some(CropRect { x: min_x, y: min_y, w: max_x - min_x + 1u64, h: max_y - min_y + 1u64 })
+    } else {
+        .None
+    }
+}
+
+priv fn flip_h_rgba(src: [u32], w: u64, h: u64) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity<u32>(w * h)
+    for y in 0..h {
+        let row = y * w
+        for x in 0..w {
+            out.push(src[row + (w - 1u64 - x)])
+        }
+    }
+    out
+}
+
+priv fn flip_v_rgba(src: [u32], w: u64, h: u64) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity<u32>(w * h)
+    for y in 0..h {
+        let row = (h - 1u64 - y) * w
+        for x in 0..w {
+            out.push(src[row + x])
+        }
+    }
+    out
+}
+
+priv fn rotate_rgba(src: [u32], w: u64, h: u64, deg: u16) -> (Vec<u32>, u64, u64) {
+    if deg == 90u16 {
+        let nw = h
+        let nh = w
+        let out: Vec<u32> = Vec.filled<u32>(nw * nh, TRANSPARENT_PX)
+        for y in 0..h {
+            let srow = y * w
+            for x in 0..w {
+                out[x * nw + (h - 1u64 - y)] = src[srow + x]
+            }
+        }
+        (out, nw, nh)
+    } else if deg == 180u16 {
+        let out: Vec<u32> = Vec.with_capacity<u32>(w * h)
+        let total = w * h
+        for i in 0..total {
+            out.push(src[total - 1u64 - i])
+        }
+        (out, w, h)
+    } else if deg == 270u16 {
+        let nw = h
+        let nh = w
+        let out: Vec<u32> = Vec.filled<u32>(nw * nh, TRANSPARENT_PX)
+        for y in 0..h {
+            let srow = y * w
+            for x in 0..w {
+                out[(w - 1u64 - x) * nw + y] = src[srow + x]
+            }
+        }
+        (out, nw, nh)
+    } else {
+        (clone_u32_vec(src), w, h)
+    }
+}
+
+priv fn clamp_u8_f64(v: f64) -> u8 {
+    let r = (v + 0.5).to_i64()
+    if r < 0i64 { 0u8 } else if r > 255i64 { 255u8 } else { r.to_u8() }
+}
+
+/// Premultiplied-alpha resampling: box/area averaging when downscaling, bilinear when upscaling.
+priv fn resample_rgba(src: [u32], sw: u64, sh: u64, dw: u64, dh: u64) -> Vec<u32> {
+    if sw == dw && sh == dh {
+        return clone_u32_vec(src)
+    }
+    let out: Vec<u32> = Vec.with_capacity<u32>(dw * dh)
+    let sw_f = sw.to_f64()
+    let sh_f = sh.to_f64()
+    let dw_f = dw.to_f64()
+    let dh_f = dh.to_f64()
+
+    if dw < sw || dh < sh {
+        // Area-weighted box average
+        for dy in 0..dh {
+            let sy0_f = dy.to_f64() * sh_f / dh_f
+            let sy1_f = (dy + 1u64).to_f64() * sh_f / dh_f
+            let y0 = sy0_f.to_u64()
+            let y1_raw = sy1_f.to_u64()
+            let y1 = if y1_raw.to_f64() < sy1_f { y1_raw + 1u64 } else { y1_raw }
+            let y_end = if y1 < sh { y1 } else { sh }
+            for dx in 0..dw {
+                let sx0_f = dx.to_f64() * sw_f / dw_f
+                let sx1_f = (dx + 1u64).to_f64() * sw_f / dw_f
+                let x0 = sx0_f.to_u64()
+                let x1_raw = sx1_f.to_u64()
+                let x1 = if x1_raw.to_f64() < sx1_f { x1_raw + 1u64 } else { x1_raw }
+                let x_end = if x1 < sw { x1 } else { sw }
+
+                let sum_r = 0.0
+                let sum_g = 0.0
+                let sum_b = 0.0
+                let sum_a = 0.0
+                let sum_w = 0.0
+                for sy in y0..y_end {
+                    let wy_lo = if sy.to_f64() > sy0_f { sy.to_f64() } else { sy0_f }
+                    let wy_hi = if (sy + 1u64).to_f64() < sy1_f { (sy + 1u64).to_f64() } else { sy1_f }
+                    let wy = wy_hi - wy_lo
+                    let srow = sy * sw
+                    for sx in x0..x_end {
+                        let wx_lo = if sx.to_f64() > sx0_f { sx.to_f64() } else { sx0_f }
+                        let wx_hi = if (sx + 1u64).to_f64() < sx1_f { (sx + 1u64).to_f64() } else { sx1_f }
+                        let wt = (wx_hi - wx_lo) * wy
+                        sum_w = sum_w + wt
+                        let px = src[srow + sx]
+                        if px != TRANSPARENT_PX {
+                            sum_a = sum_a + wt
+                            sum_r = sum_r + ((px >> 16) & 0xFFu32).to_f64() * wt
+                            sum_g = sum_g + ((px >> 8) & 0xFFu32).to_f64() * wt
+                            sum_b = sum_b + (px & 0xFFu32).to_f64() * wt
+                        }
+                    }
+                }
+                if sum_w <= 0.0 || sum_a < sum_w * 0.5 {
+                    out.push(TRANSPARENT_PX)
+                } else {
+                    out.push(pack_rgb(Rgb {
+                        r: clamp_u8_f64(sum_r / sum_a),
+                        g: clamp_u8_f64(sum_g / sum_a),
+                        b: clamp_u8_f64(sum_b / sum_a),
+                    }))
+                }
+            }
+        }
+    } else {
+        // Bilinear interpolation (premultiplied alpha)
+        for dy in 0..dh {
+            let gy = ((dy.to_f64() + 0.5) * sh_f / dh_f) - 0.5
+            let gy_c = if gy < 0.0 { 0.0 } else if gy > sh_f - 1.0 { sh_f - 1.0 } else { gy }
+            let y0 = gy_c.to_u64()
+            let y1 = if y0 + 1u64 < sh { y0 + 1u64 } else { y0 }
+            let fy = gy_c - y0.to_f64()
+            for dx in 0..dw {
+                let gx = ((dx.to_f64() + 0.5) * sw_f / dw_f) - 0.5
+                let gx_c = if gx < 0.0 { 0.0 } else if gx > sw_f - 1.0 { sw_f - 1.0 } else { gx }
+                let x0 = gx_c.to_u64()
+                let x1 = if x0 + 1u64 < sw { x0 + 1u64 } else { x0 }
+                let fx = gx_c - x0.to_f64()
+
+                let p00 = src[y0 * sw + x0]
+                let p10 = src[y0 * sw + x1]
+                let p01 = src[y1 * sw + x0]
+                let p11 = src[y1 * sw + x1]
+                let w00 = (1.0 - fx) * (1.0 - fy)
+                let w10 = fx * (1.0 - fy)
+                let w01 = (1.0 - fx) * fy
+                let w11 = fx * fy
+
+                let a00 = if p00 != TRANSPARENT_PX { w00 } else { 0.0 }
+                let a10 = if p10 != TRANSPARENT_PX { w10 } else { 0.0 }
+                let a01 = if p01 != TRANSPARENT_PX { w01 } else { 0.0 }
+                let a11 = if p11 != TRANSPARENT_PX { w11 } else { 0.0 }
+                let sa = a00 + a10 + a01 + a11
+                if sa < 0.5 {
+                    out.push(TRANSPARENT_PX)
+                } else {
+                    let sr = ((p00 >> 16) & 0xFFu32).to_f64() * a00
+                        + ((p10 >> 16) & 0xFFu32).to_f64() * a10
+                        + ((p01 >> 16) & 0xFFu32).to_f64() * a01
+                        + ((p11 >> 16) & 0xFFu32).to_f64() * a11
+                    let sg = ((p00 >> 8) & 0xFFu32).to_f64() * a00
+                        + ((p10 >> 8) & 0xFFu32).to_f64() * a10
+                        + ((p01 >> 8) & 0xFFu32).to_f64() * a01
+                        + ((p11 >> 8) & 0xFFu32).to_f64() * a11
+                    let sb = (p00 & 0xFFu32).to_f64() * a00
+                        + (p10 & 0xFFu32).to_f64() * a10
+                        + (p01 & 0xFFu32).to_f64() * a01
+                        + (p11 & 0xFFu32).to_f64() * a11
+                    out.push(pack_rgb(Rgb {
+                        r: clamp_u8_f64(sr / sa),
+                        g: clamp_u8_f64(sg / sa),
+                        b: clamp_u8_f64(sb / sa),
+                    }))
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Applies crop, crop-transparency, flip, rotate, and resize/scale to `gif`.
+pub fn apply_transforms(
+    gif: GifFile,
+    spec: TransformSpec,
+    color_method: ColorMethod,
+    dither: bool,
+) -> GifFile fails { GifError } {
+    if spec.is_empty() || gif.frames.is_empty() {
+        return build_result_gif(gif, move clone_color_table_opt(gif.screen.global_color_table), move clone_frames(gif.frames.view_of()))
+    }
+    let sw = gif.screen.width.to_u64()
+    let sh = gif.screen.height.to_u64()
+    let rendered = render_rgba_frames(gif)?
+
+    let cur_w = sw
+    let cur_h = sh
+
+    // 1. Explicit crop
+    if spec.crop is .Some(cr) {
+        if cr.w == 0u64 || cr.h == 0u64 || cr.x >= cur_w || cr.y >= cur_h
+            || cr.x + cr.w > cur_w || cr.y + cr.h > cur_h {
+            fail .InvalidCrop
+        }
+        for rf in mut rendered {
+            rf.pixels = crop_rgba(rf.pixels.view_of(), cur_w, cr)
+        }
+        cur_w = cr.w
+        cur_h = cr.h
+    }
+
+    // 2. Auto-crop transparent borders across all frames
+    if spec.crop_transparency {
+        match union_opaque_bbox(rendered.view_of(), cur_w, cur_h) {
+            .Some(bb) => {
+                if bb.x != 0u64 || bb.y != 0u64 || bb.w != cur_w || bb.h != cur_h {
+                    for rf in mut rendered {
+                        rf.pixels = crop_rgba(rf.pixels.view_of(), cur_w, bb)
+                    }
+                    cur_w = bb.w
+                    cur_h = bb.h
+                }
+            },
+            .None => {
+                for rf in mut rendered {
+                    rf.pixels = [TRANSPARENT_PX]
+                }
+                cur_w = 1u64
+                cur_h = 1u64
+            },
+        }
+    }
+
+    // 3. Flips
+    if spec.flip_h {
+        for rf in mut rendered {
+            rf.pixels = flip_h_rgba(rf.pixels.view_of(), cur_w, cur_h)
+        }
+    }
+    if spec.flip_v {
+        for rf in mut rendered {
+            rf.pixels = flip_v_rgba(rf.pixels.view_of(), cur_w, cur_h)
+        }
+    }
+
+    // 4. Rotation
+    if spec.rotate_deg != 0u16 {
+        let next_w = cur_w
+        let next_h = cur_h
+        for rf in mut rendered {
+            let (rot, rw, rh) = rotate_rgba(rf.pixels.view_of(), cur_w, cur_h, spec.rotate_deg)
+            rf.pixels = rot
+            next_w = rw
+            next_h = rh
+        }
+        cur_w = next_w
+        cur_h = next_h
+    }
+
+    // 5. Resize / scale
+    let (dst_w, dst_h) = resolve_resize_dims(cur_w, cur_h, spec.resize)?
+    if dst_w > 65535u64 || dst_h > 65535u64 {
+        fail .InvalidResize
+    }
+    if dst_w != cur_w || dst_h != cur_h {
+        for rf in mut rendered {
+            rf.pixels = resample_rgba(rf.pixels.view_of(), cur_w, cur_h, dst_w, dst_h)
+        }
+        cur_w = dst_w
+        cur_h = dst_h
+    }
+
+    // 6. Re-encode transformed frames (lossless if <= 256/255 colors, else quantize)
+    let out_gct = clone_color_table_opt(gif.screen.global_color_table)
+    let enc_scratch = LzwEncodeScratch.new()
+    let out_frames: Vec<Frame> = Vec.with_capacity<Frame>(rendered.len())
+
+    for rf in rendered {
+        let ht = has_transparent_pixel(rf.pixels.view_of())
+        let limit: u64 = if ht { 255u64 } else { 256u64 }
+        let (ct, idx, ti): (ColorTable, Vec<u8>, Option<u8>) = if has_at_most_opaque_colors(rf.pixels.view_of(), limit) {
+            build_palette_and_indices(rf.pixels.view_of(), rf.preferred_ct, rf.preferred_trans)
+        } else {
+            let qct = quantize_colors(rf.pixels.view_of(), limit, color_method)
+            let pal = qct.colors
+            let ti_opt: Option<u8> = if ht {
+                let t = pal.len().to_u8()
+                pal.push(Rgb { r: 0u8, g: 0u8, b: 0u8 })
+                .Some(t)
+            } else {
+                .None
+            }
+            if pal.len() < 2u64 {
+                pal.push(Rgb { r: 0u8, g: 0u8, b: 0u8 })
+            }
+            let full_ct = ColorTable { colors: pal }
+            let mapped = map_and_dither(rf.pixels.view_of(), cur_w, cur_h, full_ct, dither, ti_opt)
+            (full_ct, mapped, ti_opt)
+        }
+        let gct_eq = match out_gct { .Some(g) => ct.equals(g), .None => false }
+        let min_cs = min_code_size_for_colors(ct.len())
+        let raw_sub = lzw_encode_sub_blocks_reuse(min_cs, idx.view_of(), mut enc_scratch)?
+        out_frames.push(make_frame(
+            0u16, 0u16, cur_w.to_u16(), cur_h.to_u16(), false, false,
+            move (if gct_eq { .None } else { .Some(ct) }),
+            make_gce_opt(rf.delay_cs, if ht { 2u8 } else { 0u8 }, rf.user_input, ti),
+            rf.leading_extensions.view_of(),
+            min_cs, move raw_sub,
+        ))
+    }
+
+    let res = GifFile {
+        version: gif.version,
+        screen: ScreenDescriptor {
+            width: cur_w.to_u16(),
+            height: cur_h.to_u16(),
+            color_resolution: gif.screen.color_resolution,
+            sorted: gif.screen.sorted,
+            bg_color_index: gif.screen.bg_color_index,
+            pixel_aspect_ratio: gif.screen.pixel_aspect_ratio,
+            global_color_table: out_gct,
+        },
+        loop_count: gif.loop_count,
+        frames: out_frames,
+        trailing_extensions: clone_extensions(gif.trailing_extensions.view_of()),
+    }
+    if res.screen.global_color_table.is_none() {
+        promote_shared_lct_to_gct(mut res)
+    }
+    res
+}
+
+test "rotate_rgba 90/180/270 and flips preserve pixels" {
+    // 2x3: [1, 2; 3, 4; 5, 6]
+    let src: Vec<u32> = [1u32, 2u32, 3u32, 4u32, 5u32, 6u32]
+    let (r90, w90, h90) = rotate_rgba(src.view_of(), 2u64, 3u64, 90u16)
+    assert w90 == 3u64 && h90 == 2u64
+    assert r90 == [5u32, 3u32, 1u32, 6u32, 4u32, 2u32]
+    let (r180, _, _) = rotate_rgba(src.view_of(), 2u64, 3u64, 180u16)
+    assert r180 == [6u32, 5u32, 4u32, 3u32, 2u32, 1u32]
+    let (r270, w270, h270) = rotate_rgba(src.view_of(), 2u64, 3u64, 270u16)
+    assert w270 == 3u64 && h270 == 2u64
+    assert r270 == [2u32, 4u32, 6u32, 1u32, 3u32, 5u32]
+    assert flip_h_rgba(src.view_of(), 2u64, 3u64) == [2u32, 1u32, 4u32, 3u32, 6u32, 5u32]
+    assert flip_v_rgba(src.view_of(), 2u64, 3u64) == [5u32, 6u32, 3u32, 4u32, 1u32, 2u32]
+}
+
+test "resolve_resize_dims handles auto, fit, touch, and scale" {
+    assert (resolve_resize_dims(8u64, 9u64, .Exact { width: 12u64, height: 0u64 })?) == (12u64, 14u64)
+    assert (resolve_resize_dims(8u64, 9u64, .Fit { width: 5u64, height: 5u64 })?) == (4u64, 5u64)
+    assert (resolve_resize_dims(8u64, 9u64, .Fit { width: 20u64, height: 20u64 })?) == (8u64, 9u64)
+    assert (resolve_resize_dims(8u64, 9u64, .Touch { width: 16u64, height: 16u64 })?) == (14u64, 16u64)
+    assert (resolve_resize_dims(8u64, 9u64, .Scale { sx: 0.5, sy: 2.0 })?) == (4u64, 18u64)
+    assert (try resolve_resize_dims(8u64, 9u64, .Exact { width: 0u64, height: 0u64 })).is_err()
+}
+
+test "apply_transforms crops transparent borders across frames" {
+    let gct = ColorTable {
+        colors: [
+            Rgb { r: 0u8, g: 0u8, b: 0u8 },
+            Rgb { r: 255u8, g: 0u8, b: 0u8 },
+        ],
+    }
+    let f0: Vec<u8> = Vec.filled<u8>(16, 0u8)
+    f0[1 * 4 + 1] = 1u8
+    f0[2 * 4 + 2] = 1u8
+    let enc = LzwEncodeScratch.new()
+    let raw = lzw_encode_sub_blocks_reuse(2u8, f0.view_of(), mut enc)?
+    let g = GifFile {
+        version: .V89a,
+        screen: ScreenDescriptor {
+            width: 4u16, height: 4u16, color_resolution: 1u8, sorted: false,
+            bg_color_index: 0u8, pixel_aspect_ratio: 0u8, global_color_table: .Some(gct),
+        },
+        loop_count: .None,
+        frames: [make_frame(0u16, 0u16, 4u16, 4u16, false, false, .None, .Some(GraphicControlExt { disposal: 2u8, user_input: false, transparent_index: .Some(0u8), delay_cs: 5u16 }), [], 2u8, move raw)],
+        trailing_extensions: [],
+    }
+    let spec = TransformSpec.default()
+    spec.crop_transparency = true
+    let out = apply_transforms(g, spec, .MedianCut, false)?
+    assert out.screen.width == 2u16
+    assert out.screen.height == 2u16
+}

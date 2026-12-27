@@ -10,15 +10,15 @@ pub enum OptimizeMode {
     Level3,
 }
 
-const TRANSPARENT_PX: u32 = 0u32
+pub const TRANSPARENT_PX: u32 = 0u32
 const INDEXED_TAG: u32 = 0x80000000u32
 
-priv fn pack_rgb(c: Rgb) -> u32 {
+pub fn pack_rgb(c: Rgb) -> u32 {
     0xFF000000u32 | (c.r.to_u32() << 16) | (c.g.to_u32() << 8) | c.b.to_u32()
 }
 
 @overflow(wrap)
-priv fn clone_u32_vec(src: [u32]) -> Vec<u32> {
+pub fn clone_u32_vec(src: [u32]) -> Vec<u32> {
     let out: Vec<u32> = Vec.with_capacity<u32>(src.len())
     for v in src {
         out.push(v)
@@ -27,7 +27,7 @@ priv fn clone_u32_vec(src: [u32]) -> Vec<u32> {
 }
 
 @overflow(wrap)
-priv fn min_code_size_for_colors(num_colors: u64) -> u8 {
+pub fn min_code_size_for_colors(num_colors: u64) -> u8 {
     loop (bits: u8 = 2, cap: u64 = 4) {
         if cap >= num_colors || bits >= 8 {
             break bits
@@ -36,7 +36,7 @@ priv fn min_code_size_for_colors(num_colors: u64) -> u8 {
     }
 }
 
-priv fn active_color_table(frame: Frame, gct: Option<ColorTable>) -> Option<ColorTable> {
+pub fn active_color_table(frame: Frame, gct: Option<ColorTable>) -> Option<ColorTable> {
     match frame.local_color_table {
         .Some(lct) => .Some(clone_color_table(lct)),
         .None => clone_color_table_opt(gct),
@@ -70,7 +70,7 @@ priv fn all_frames_nodisp(gif: GifFile) -> bool {
     true
 }
 
-priv fn gce_or_default(gce: Option<GraphicControlExt>, default_disp: u8) -> GraphicControlExt {
+pub fn gce_or_default(gce: Option<GraphicControlExt>, default_disp: u8) -> GraphicControlExt {
     gce ?? GraphicControlExt {
         disposal: default_disp,
         user_input: false,
@@ -79,7 +79,7 @@ priv fn gce_or_default(gce: Option<GraphicControlExt>, default_disp: u8) -> Grap
     }
 }
 
-priv fn make_gce_opt(delay_cs: u16, disposal: u8, user_input: bool, ti: Option<u8>) -> Option<GraphicControlExt> {
+pub fn make_gce_opt(delay_cs: u16, disposal: u8, user_input: bool, ti: Option<u8>) -> Option<GraphicControlExt> {
     if delay_cs == 0 && disposal == 0 && !user_input && ti.is_none() {
         .None
     } else {
@@ -87,7 +87,7 @@ priv fn make_gce_opt(delay_cs: u16, disposal: u8, user_input: bool, ti: Option<u
     }
 }
 
-priv fn make_frame(
+pub fn make_frame(
     left: u16,
     top: u16,
     width: u16,
@@ -128,7 +128,7 @@ priv fn copy_frame_with_gce(frame: Frame, disposal: u8, user_input: bool, ti: Op
 
 /// Decodes frame pixels into reusable `dec_out` without copying when non-interlaced.
 /// Returns non-empty `Vec<u8>` only when interlaced (caller picks `interlaced_buf` or `dec_out[0..total]`).
-priv fn decode_frame_into(
+pub fn decode_frame_into(
     frame: Frame,
     mut scratch: LzwDecodeScratch,
     mut dec_out: Vec<u8>,
@@ -197,7 +197,7 @@ priv fn merge_used_flags(mut global_used: Vec<bool>, frame_used: [bool], ti_opt:
     }
 }
 
-priv fn build_result_gif(gif: GifFile, move gct: Option<ColorTable>, move frames: Vec<Frame>) -> GifFile {
+pub fn build_result_gif(gif: GifFile, move gct: Option<ColorTable>, move frames: Vec<Frame>) -> GifFile {
     GifFile {
         version: gif.version,
         screen: ScreenDescriptor {
@@ -216,7 +216,7 @@ priv fn build_result_gif(gif: GifFile, move gct: Option<ColorTable>, move frames
 }
 
 @overflow(wrap)
-priv fn composite_frame(
+pub fn composite_frame(
     mut canvas: Vec<u32>,
     screen_w: u64,
     screen_h: u64,
@@ -317,13 +317,13 @@ priv fn pack_indexed_u32_to_u8(
     .Some(.Some(ti))
 }
 
-priv struct PaletteLut {
+pub struct PaletteLut {
     keys: Vec<u32>
     vals: Vec<u8>
 }
 
 @overflow(wrap)
-priv fn PaletteLut.from_colors(colors: [Rgb]) -> PaletteLut {
+pub fn PaletteLut.from_colors(colors: [Rgb]) -> PaletteLut {
     let keys: Vec<u32> = Vec.filled<u32>(1024u64, 0u32)
     let vals: Vec<u8> = Vec.filled<u8>(1024u64, 0u8)
     for i in 0..colors.len() {
@@ -346,7 +346,7 @@ priv fn PaletteLut.from_colors(colors: [Rgb]) -> PaletteLut {
 }
 
 @overflow(wrap)
-priv fn PaletteLut.lookup(lut: PaletteLut, px: u32) -> i64 {
+pub fn PaletteLut.lookup(lut: PaletteLut, px: u32) -> i64 {
     let slot: u64 = ((px * 2654435761u32) >> 22).to_u64()
     loop (s: u64 = slot) {
         let existing = lut.keys[s]
@@ -408,7 +408,7 @@ priv fn try_map_with_table(
     .Some((out, trans_out))
 }
 
-priv fn has_transparent_pixel(pixels: [u32]) -> bool {
+pub fn has_transparent_pixel(pixels: [u32]) -> bool {
     for px in pixels {
         if px == TRANSPARENT_PX {
             return true
@@ -418,7 +418,7 @@ priv fn has_transparent_pixel(pixels: [u32]) -> bool {
 }
 
 @overflow(wrap)
-priv fn build_palette_and_indices(
+pub fn build_palette_and_indices(
     pixels: [u32],
     preferred_ct: Option<ColorTable>,
     preferred_trans: Option<u8>,
@@ -815,7 +815,7 @@ priv fn extract_rect_pixels(
 }
 
 @overflow(wrap)
-priv fn has_at_most_opaque_colors(pixels: [u32], limit: u64) -> bool {
+pub fn has_at_most_opaque_colors(pixels: [u32], limit: u64) -> bool {
     let ht: Vec<u32> = Vec.filled<u32>(1024u64, 0u32)
     let count: u64 = 0u64
     for px in pixels {
@@ -853,7 +853,7 @@ priv fn needs_clear_for_transparent(prev: [u32], cur: [u32]) -> bool {
     false
 }
 
-priv fn advance_orig_canvas(cur: [u32], saved: [u32], sw: u64, sh: u64, frame: Frame, orig_disposal: u8) -> Vec<u32> {
+pub fn advance_orig_canvas(cur: [u32], saved: [u32], sw: u64, sh: u64, frame: Frame, orig_disposal: u8) -> Vec<u32> {
     if orig_disposal == 3 {
         clone_u32_vec(saved)
     } else {
@@ -875,7 +875,7 @@ priv fn set_frame_disposal(mut frame: Frame, disp: u8) {
     })
 }
 
-priv fn promote_shared_lct_to_gct(mut gif: GifFile) {
+pub fn promote_shared_lct_to_gct(mut gif: GifFile) {
     if gif.frames.is_empty() {
         return
     }
@@ -1639,6 +1639,52 @@ pub fn apply_optimize(gif: GifFile, mode: OptimizeMode, keep_empty: bool) -> Gif
         .Level2 => optimize_gif(gif, 2u8, keep_empty)?,
         .Level3 => optimize_gif(gif, 3u8, keep_empty)?,
     }
+}
+
+/// Full-screen composited RGBA frame used by transforms and color reduction.
+pub struct RgbaFrame {
+    pub pixels: Vec<u32>
+    pub delay_cs: u16
+    pub user_input: bool
+    pub leading_extensions: Vec<ExtensionBlock>
+    pub preferred_ct: Option<ColorTable>
+    pub preferred_trans: Option<u8>
+}
+
+/// Renders every frame in `gif` to a full logical-screen RGBA buffer, honoring
+/// frame offsets, interlacing, transparency, and disposal methods.
+pub fn render_rgba_frames(gif: GifFile) -> Vec<RgbaFrame> fails { GifError } {
+    let sw = gif.screen.width.to_u64()
+    let sh = gif.screen.height.to_u64()
+    let canvas_len = sw * sh
+    let prev: Vec<u32> = Vec.filled<u32>(canvas_len, TRANSPARENT_PX)
+    let saved: Vec<u32> = Vec.filled<u32>(canvas_len, TRANSPARENT_PX)
+    let dec_out: Vec<u8> = Vec.filled<u8>(canvas_len, 0u8)
+    let dec_scratch = LzwDecodeScratch.new()
+    let out: Vec<RgbaFrame> = Vec.with_capacity<RgbaFrame>(gif.frames.len())
+    for frame in gif.frames {
+        let gce = gce_or_default(frame.gce, 0u8)
+        let ct = active_color_table(frame, gif.screen.global_color_table)
+        let total_px = frame.width.to_u64() * frame.height.to_u64()
+        let inter = decode_frame_into(frame, mut dec_scratch, mut dec_out)?
+        let idx: [u8] = if frame.interlaced { inter.view_of() } else { dec_out.view_of()[0..total_px] }
+        if gce.disposal == 3 {
+            saved = clone_u32_vec(prev.view_of())
+        }
+        let cur = clone_u32_vec(prev.view_of())
+        composite_frame(mut cur, sw, sh, frame, idx, ct, gce.transparent_index, false)
+        let next_prev = advance_orig_canvas(cur.view_of(), saved.view_of(), sw, sh, frame, gce.disposal)
+        out.push(RgbaFrame {
+            pixels: cur,
+            delay_cs: gce.delay_cs,
+            user_input: gce.user_input,
+            leading_extensions: clone_extensions(frame.leading_extensions.view_of()),
+            preferred_ct: ct,
+            preferred_trans: gce.transparent_index,
+        })
+        prev = next_prev
+    }
+    out
 }
 
 priv fn render_all_frames(gif: GifFile) -> Vec<Vec<u32>> fails { GifError } {

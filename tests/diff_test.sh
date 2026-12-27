@@ -344,6 +344,122 @@ if [[ -f "$FIXTURES_DIR/basic_meta.gif" ]]; then
         "$GIFSICLE" --info "$tmp/b.rn1.gif"
         fail=$((fail + 1))
     fi
+
+    "$BGIFSICLE" "$FIXTURES_DIR/basic_meta.gif" --no-comments -d 10 -c hi '#0' -d 20 -c bye '#1' -o "$tmp/b.pos.gif"
+    "$GIFSICLE" "$FIXTURES_DIR/basic_meta.gif" --no-comments -d 10 -c hi '#0' -d 20 -c bye '#1' -o "$tmp/g.pos.gif"
+    "$GIFSICLE" --info "$tmp/b.pos.gif" > "$tmp/b.pos.raw"
+    "$GIFSICLE" --info "$tmp/g.pos.gif" > "$tmp/g.pos.raw"
+    normalize_info "$tmp/b.pos.raw" "$tmp/b.pos.info"
+    normalize_info "$tmp/g.pos.raw" "$tmp/g.pos.info"
+    if diff -u "$tmp/g.pos.info" "$tmp/b.pos.info" > "$tmp/diff.txt" && verify_pixels_and_timing "$tmp/g.pos.gif" "$tmp/b.pos.gif" 1; then
+        echo "PASS  [basic_meta.gif positional -d/-c] matches gifsicle structure, pixels, and timing"
+        pass=$((pass + 1))
+    else
+        echo "FAIL  [basic_meta.gif positional -d/-c] differs from gifsicle"
+        cat "$tmp/diff.txt"
+        fail=$((fail + 1))
+    fi
+
+    for crop_arg in "1,1+4x4" "1,1-5,5"; do
+        "$BGIFSICLE" --crop "$crop_arg" "$FIXTURES_DIR/basic_meta.gif" -o "$tmp/b.crop.gif"
+        "$GIFSICLE" --crop "$crop_arg" "$FIXTURES_DIR/basic_meta.gif" -o "$tmp/g.crop.gif"
+        if verify_pixels_and_timing "$tmp/g.crop.gif" "$tmp/b.crop.gif" 1; then
+            echo "PASS  [basic_meta.gif --crop $crop_arg] matches gifsicle pixels and timing"
+            pass=$((pass + 1))
+        else
+            echo "FAIL  [basic_meta.gif --crop $crop_arg] differs from gifsicle"
+            fail=$((fail + 1))
+        fi
+    done
+fi
+
+if [[ -f "$FIXTURES_DIR/interlaced.gif" ]]; then
+    for xform in --rotate-90 --rotate-180 --rotate-270 --flip-horizontal --flip-vertical; do
+        "$BGIFSICLE" "$xform" "$FIXTURES_DIR/interlaced.gif" -o "$tmp/b.xf.gif"
+        "$GIFSICLE" "$xform" "$FIXTURES_DIR/interlaced.gif" -o "$tmp/g.xf.gif"
+        if verify_pixels_and_timing "$tmp/g.xf.gif" "$tmp/b.xf.gif" 1; then
+            echo "PASS  [interlaced.gif $xform] matches gifsicle pixels and timing"
+            pass=$((pass + 1))
+        else
+            echo "FAIL  [interlaced.gif $xform] differs from gifsicle"
+            fail=$((fail + 1))
+        fi
+    done
+
+    for spec in "--resize:12x_:12x14" "--resize-fit:5x5:4x5" "--resize-touch:16x16:14x16" "--scale:0.5x2:4x18"; do
+        IFS=: read -r rflag rval expect <<< "$spec"
+        "$BGIFSICLE" "$rflag" "$rval" "$FIXTURES_DIR/interlaced.gif" -o "$tmp/b.rs.gif"
+        if "$GIFSICLE" --info "$tmp/b.rs.gif" | grep -q "logical screen $expect"; then
+            echo "PASS  [interlaced.gif $rflag $rval] screen $expect"
+            pass=$((pass + 1))
+        else
+            echo "FAIL  [interlaced.gif $rflag $rval] expected $expect"
+            "$GIFSICLE" --info "$tmp/b.rs.gif"
+            fail=$((fail + 1))
+        fi
+    done
+fi
+
+if [[ -f "$FIXTURES_DIR/multi_lct_349.gif" ]]; then
+    "$BGIFSICLE" --colors 16 --dither "$FIXTURES_DIR/multi_lct_349.gif" -o "$tmp/b.k16.gif"
+    if "$GIFSICLE" --info "$tmp/b.k16.gif" | grep -q 'global color table \[16\]'; then
+        echo "PASS  [multi_lct_349.gif --colors 16 --dither] validates with GCT [16]"
+        pass=$((pass + 1))
+    else
+        echo "FAIL  [multi_lct_349.gif --colors 16 --dither] unexpected color table"
+        "$GIFSICLE" --info "$tmp/b.k16.gif"
+        fail=$((fail + 1))
+    fi
+fi
+
+# End-to-end --lossy test on a deterministic noisy gradient
+python3 - "$tmp/noisy.gif" <<'PY'
+import struct, sys
+w, h = 96, 64
+gct = [(i, i, i) for i in range(256)]
+seed = 1234567
+px = bytearray(w * h)
+for y in range(h):
+    for x in range(w):
+        seed = (seed * 1103515245 + 12345) & 0x7FFFFFFF
+        noise = (seed >> 16) % 28
+        base = (x * 180) // w + (y * 45) // h
+        px[y * w + x] = min(255, base + noise)
+cl, eoi, cs, maxc = 256, 257, 9, 512
+bits = nbits = 0; buf = bytearray()
+def emit(c):
+    global bits, nbits
+    bits |= c << nbits; nbits += cs
+    while nbits >= 8: buf.append(bits & 0xFF); bits >>= 8; nbits -= 8
+emit(cl); cnt = 0
+for b in px:
+    emit(b); cnt += 1
+    if cnt >= maxc - eoi - 2: emit(cl); cnt = 0
+emit(eoi)
+if nbits > 0: buf.append(bits & 0xFF)
+sb = bytearray()
+for i in range(0, len(buf), 255):
+    ch = buf[i:i+255]; sb.append(len(ch)); sb += ch
+sb.append(0)
+out = bytearray(b"GIF89a") + struct.pack("<HHBBB", w, h, 0xF7, 0, 0)
+out += b"".join(bytes(c) for c in gct)
+out += bytes([0x2C]) + struct.pack("<HHHHB", 0, 0, w, h, 0) + bytes([8]) + sb + b";"
+open(sys.argv[1], "wb").write(out)
+PY
+"$GIFSICLE" "$tmp/noisy.gif" -o "$tmp/noisy.base.gif"
+"$BGIFSICLE" --lossy=20 "$tmp/noisy.base.gif" -o "$tmp/noisy.l20.gif"
+"$BGIFSICLE" --lossy=80 "$tmp/noisy.base.gif" -o "$tmp/noisy.l80.gif"
+"$GIFSICLE" --info "$tmp/noisy.l20.gif" >/dev/null
+"$GIFSICLE" --info "$tmp/noisy.l80.gif" >/dev/null
+sz_base="$(wc -c < "$tmp/noisy.base.gif")"
+sz_l20="$(wc -c < "$tmp/noisy.l20.gif")"
+sz_l80="$(wc -c < "$tmp/noisy.l80.gif")"
+if [[ "$sz_l20" -lt "$sz_base" && "$sz_l80" -lt "$sz_l20" ]]; then
+    echo "PASS  [noisy --lossy] base=$sz_base > l20=$sz_l20 > l80=$sz_l80 bytes"
+    pass=$((pass + 1))
+else
+    echo "FAIL  [noisy --lossy] expected base > l20 > l80, got base=$sz_base l20=$sz_l20 l80=$sz_l80"
+    fail=$((fail + 1))
 fi
 
 if [[ ${#gifs[@]} -ge 2 ]]; then

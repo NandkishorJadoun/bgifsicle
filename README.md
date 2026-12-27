@@ -24,10 +24,17 @@ A from-scratch rewrite of [gifsicle](https://www.lcdf.org/gifsicle/) in [Blood](
   - `-c` / `--comment <text>` and `--no-comments` — add comments or clear existing comments
   - `-n` / `--name <text>` and `--no-names` — name the next input's first frame or next `#spec` frame (`0xCE`), or strip existing frame names
   - `--no-extensions` — strip non-comment, non-name extension blocks (preserving GCE, loop, comments, and names)
-  - Note: `-d`, `-D`, `-p`, `-t`, and `-c` apply globally rather than positionally per frame (`-c` always inserts before the first frame)
+  - `-d`, `-D`, `-p`, `-t`, `--no-transparent`, `-c`, `-n`, `--no-comments`, `--no-extensions`, and `--no-names` apply positionally to subsequent inputs and `#spec` frames (sticky for `-d`/`-D`/`-p`/`-t`/`--no-*`, one-shot for `-c`/`-n`)
   - Frame selection: `#N`, `#-N`, `#A-B`, `#A-`, `#-B`, and `#name` (multiple specs per input file and inline `file.gif#spec`)
   - Frame-change actions: `--delete FRAMES`, `--append GIFS`, `--insert-before FRAME GIFS` (uses the first matched target frame), `--replace FRAMES GIFS` (preserves first replaced frame's name unless overridden with `-n`), and `--done`
   - Merging multiple input GIFs (expands logical screen to max dimensions and promotes differing input global color tables to frame-level local color tables without quantization)
+- **Geometry transforms** (`crop -> crop-transparency -> flip -> rotate -> resize/scale`, premultiplied-alpha area-average downscale / bilinear upscale):
+  - `--crop <X,Y+WxH|X,Y-X2,Y2>` (exclusive end coordinates) and `--crop-transparency` (union opaque bbox across all frames)
+  - `--flip-horizontal`, `--flip-vertical`, `--rotate-90`, `--rotate-180`, `--rotate-270`, and `--no-rotate`
+  - `--resize <WxH>` (`_` keeps proportional axis), `--resize-width <W>`, `--resize-height <H>`, `--resize-fit <WxH>`, `--resize-touch <WxH>`, and `--scale <X[xY]>`
+- **Color reduction & lossy encoding**:
+  - `-k` / `--colors <N>` (`2..=256`), `--color-method <median-cut|diversity|blend-diversity>`, `-f` / `--dither`, and `--no-dither` (integer Floyd-Steinberg error diffusion)
+  - `--lossy[=<N>]` (default `20`; `0` disables) — LZW-friendly horizontal run matching with damped error diffusion, keeping original sub-blocks when lossy output is not smaller
 - **Optimization & unoptimization**:
   - `-U` / `--unoptimize` — expand frames to full logical screen `(0, 0, W, H)`, deinterlaced, with explicit pixels and self-contained disposal (`none` when opaque, `background` when transparent); falls back to returning the input unchanged if a composited frame exceeds 256 colors (255 with transparency)
   - `-O` / `-O1` / `--optimize=1` — store only changed bounding sub-rectangles (falling back to transparency masking or original frame/GIF to stay lossless when a changed rect exceeds 256 colors), and merge identical consecutive frames' delays
@@ -39,14 +46,13 @@ A from-scratch rewrite of [gifsicle](https://www.lcdf.org/gifsicle/) in [Blood](
   - `-b` / `--batch` — modify input files in place atomically (rejects `-o` and `-`; validates all inputs before writing)
   - `-e` / `--explode` — write one file per frame (`input.000`, `input.001`, …) preserving logical screen and loop count (rejects `-o` and `-`)
 - **Output & CLI**: `-o` / `--output <file>`, stdin/stdout (`-`), combined short flags (e.g. `-Ih`, `-Id10`, `-p10,20`, `-B#f0a`), `-h` / `--help`, `--version`, and `bgifsicle:` errors to stderr with exit code `1`.
-- **Differential test harness**: `tests/diff_test.sh` compares `bgifsicle` against `/usr/bin/gifsicle` on the committed `.gif` fixtures in `tests/fixtures/` (exact `--info` parity, structural + pixel/timing roundtrips, positional `-n`, and exact rendered pixels + timing for `-U` and `-O1`..`-O3`).
+- **Differential test harness**: `tests/diff_test.sh` compares `bgifsicle` against `/usr/bin/gifsicle` on the committed `.gif` fixtures in `tests/fixtures/` (exact `--info` parity, structural + pixel/timing roundtrips, positional `-n`/`-d`/`-c`, crop/flip/rotate/resize/scale, `--colors --dither`, `--lossy`, and exact rendered pixels + timing for `-U` and `-O1`..`-O3`).
 
 ## Not yet implemented (vs `gifsicle 1.96`)
 
-- Lossy compression (`--lossy[=N]`)
-- Geometry transforms (`--resize`, `--scale`, `--crop`, `--crop-transparency`, `--flip-*`, `--rotate-*`)
-- Color reduction & palette tools (`-k`/`--colors`, `--color-method`, `-f`/`--dither`, `--gamma`, `--use-colormap`, `--use-exact-colormap`, `--gray`, `--transform-colormap`, `--change-color`)
-- Extra modes/inspection/flags (`-E`/`--explode-by-name`, `--color-info`/`--extension-info`/`--size-info`, `-V`/`--verbose`, `-w`/`--no-warnings`, `--no-ignore-errors`, `--nextfile`/`--multifile`, `-j`/`--threads`, `-i`/`--interlace`, `--app-extension`/`--extension`, `--careful`, `--same-*`, and positional per-frame `-d`/`-D`/`-p`/`-t`/`-c`)
+- Extra palette/colormap tools (`--gamma`, `--use-colormap`, `--use-exact-colormap`, `--gray`, `--transform-colormap`, `--change-color`)
+- Extra geometry flags (`--resize-geometry`, `--resize-method`, `--resize-colors`)
+- Extra modes/inspection/flags (`-E`/`--explode-by-name`, `--color-info`/`--extension-info`/`--size-info`, `-V`/`--verbose`, `-w`/`--no-warnings`, `--no-ignore-errors`, `--nextfile`/`--multifile`, `-j`/`--threads`, `-i`/`--interlace`, `--app-extension`/`--extension`, `--careful`, `--same-*`)
 
 ## Usage
 
@@ -70,7 +76,7 @@ Requires [Blood](https://github.com/anomalyco/blood) `0.0.23` or newer and Clang
 export PATH="$HOME/.blood/bin:$PATH"
 
 blood check           # typecheck and verify
-blood test            # run the unit test suite (18 tests)
+blood test            # run the unit test suite (25 tests)
 blood lint --dead --entry bgifsicle.main # lint and dead-code check
 blood build           # build the bgifsicle binary
 blood build --release # build an optimized release binary
@@ -176,12 +182,12 @@ Paired (interleaved) benchmarks (`BLOOD_CPU=native blood build --release --opt 3
 | Binary | Size |
 | --- | ---: |
 | `/usr/bin/gifsicle` 1.96 | 215,648 B |
-| `bgifsicle` (`blood build --release --opt z`) | 297,288 B (1.38×) |
-| `bgifsicle` (`blood build --release --opt s`) | 317,768 B (1.47×) |
-| `bgifsicle` (`BLOOD_CPU=native blood build --release --opt 3`) | 416,072 B (1.93×) |
-| `bgifsicle` (`blood build --release` / `--opt 3`) | 497,992 B (2.31×) |
+| `bgifsicle` (`blood build --release --opt z`) | 366,920 B (1.70×) |
+| `bgifsicle` (`blood build --release --opt s`) | 391,496 B (1.82×) |
+| `bgifsicle` (`BLOOD_CPU=native blood build --release --opt 3`) | 514,376 B (2.39×) |
+| `bgifsicle` (`blood build --release` / `--opt 3`) | 592,200 B (2.75×) |
 
-Measured on the current tree (Linux x86_64). Under `--opt z`, the `.blood_blame` section accounts for 52,208 B (~52.2 KB). CI reports the `--opt z` release binary size without enforcing a hard cap while features are being added.
+Measured on the current tree (Linux x86_64). Under `--opt z`, the `.blood_blame` section accounts for 56,616 B (~56.6 KB). CI reports the `--opt z` release binary size without enforcing a hard cap while features are being added.
 
 ## Repository layout
 
@@ -194,6 +200,8 @@ Measured on the current tree (Linux x86_64). Under `--opt z`, the `.blood_blame`
 | `gif/decode.blood` | GIF87a/GIF89a block parser (`decode_gif`, `decode_gif_info`) and `deinterlace` helper |
 | `gif/encode.blood` | GIF87a/GIF89a writer with raw LZW passthrough |
 | `gif/optimize.blood` | RGBA & indexed-fast-path compositor, unoptimizer (`-U`), and lossless optimizer (`-O1`..`-O3`) |
+| `gif/quantize.blood` | Color quantization (`median-cut`, `diversity`, `blend-diversity`), Floyd-Steinberg dithering, and lossy encoding |
+| `gif/transform.blood` | Geometry transforms (`crop`, `crop-transparency`, `flip`, `rotate`, `resize`, `scale`) |
 | `cli/args.blood` | `gifsicle`-compatible flag, combined short flag, `#spec`/`#name`, and frame-action parser |
 | `cli/ops.blood` | Frame selection (`#name`), merging (GCT→LCT promotion), metadata edits, and frame-change actions |
 | `cli/info.blood` | `--info` formatter matching `gifsicle 1.96` |
