@@ -1350,6 +1350,7 @@ priv fn merge_delay_into_last(mut out_frames: Vec<Frame>, delay_cs: u16) {
 /// Diffs strictly inside each frame's `(left, top, width, height)` rect, mutates `canvas` in place,
 /// and encodes indices directly without RGB hashing or `PaletteLut`.
 @overflow(wrap)
+@overflow(wrap)
 priv fn optimize_indexed_nodisp(gif: GifFile, level: u8, keep_empty: bool) -> Option<(Vec<Frame>, Vec<bool>)> fails { GifError } {
     let gct = match gif.screen.global_color_table {
         .Some(ct) => ct,
@@ -1673,6 +1674,7 @@ pub struct RgbaFrame {
     pub preferred_trans: Option<u8>
 }
 
+@overflow(wrap)
 priv fn render_frames_mode(gif: GifFile, indexed: bool) -> Vec<RgbaFrame> fails { GifError } {
     let sw = gif.screen.width.to_u64()
     let sh = gif.screen.height.to_u64()

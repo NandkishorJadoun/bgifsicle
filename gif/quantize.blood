@@ -89,6 +89,7 @@ priv fn collect_histogram_into(pixels: [u32], mut uniq: Vec<u32>, mut counts: Ve
     }
 }
 
+@overflow(wrap)
 priv fn box_split_axis(uniq: [u32], order: [u64], start: u64, end: u64) -> (u8, i32) {
     let min_r = 255i32
     let max_r = 0i32
@@ -145,6 +146,7 @@ priv fn shell_sort_box(uniq: [u32], mut order: Vec<u64>, start: u64, end: u64, c
     }
 }
 
+@overflow(wrap)
 priv fn box_average_rgb(uniq: [u32], counts: [u64], order: [u64], start: u64, end: u64) -> Rgb {
     let sum_r: u64 = 0u64
     let sum_g: u64 = 0u64
@@ -170,6 +172,8 @@ priv fn box_average_rgb(uniq: [u32], counts: [u64], order: [u64], start: u64, en
     }
 }
 
+@overflow(wrap)
+@inline(always)
 priv fn rgb_dist_sq(r1: i32, g1: i32, b1: i32, c: Rgb) -> i64 {
     let dr = (r1 - c.r.to_i32()).to_i64()
     let dg = (g1 - c.g.to_i32()).to_i64()
@@ -323,22 +327,24 @@ pub fn quantize_colors(pixels: [u32], max_colors: u64, method: ColorMethod) -> C
     quantize_histogram(uniq.view_of(), counts.view_of(), max_colors, method)
 }
 
-/// Maps RGBA pixels to palette indices, optionally applying Floyd-Steinberg error diffusion.
-pub fn map_and_dither(
+/// Maps RGBA pixels to palette indices using a prebuilt `PaletteLut` and `RgbCache`,
+/// optionally applying Floyd-Steinberg error diffusion with row-buffer reuse.
+@overflow(wrap)
+pub fn map_and_dither_reuse(
     pixels: [u32],
     width: u64,
     height: u64,
-    ct: ColorTable,
+    cols: [Rgb],
     dither: bool,
     trans_idx: Option<u8>,
+    lut: PaletteLut,
+    mut cache: RgbCache,
 ) -> Vec<u8> {
     let n = width * height
     let out: Vec<u8> = Vec.filled<u8>(n, 0u8)
     if n == 0u64 {
         return out
     }
-    let cols = ct.colors.view_of()
-    let lut = PaletteLut.from_colors(cols)
     let ti_u8 = trans_idx ?? 0u8
 
     if !dither {
@@ -351,14 +357,14 @@ pub fn map_and_dither(
                 out[i] = if exact >= 0 {
                     exact.to_u8()
                 } else {
-                    nearest_rgb(cols, rgb_r(px).to_u8(), rgb_g(px).to_u8(), rgb_b(px).to_u8(), trans_idx).to_u8()
+                    nearest_rgb_cached(cols, px, rgb_r(px).to_u8(), rgb_g(px).to_u8(), rgb_b(px).to_u8(), trans_idx, mut cache).to_u8()
                 }
             }
         }
         return out
     }
 
-    // Two-row error buffers scaled by 16 for integer Floyd-Steinberg diffusion
+    // Two-row error buffers scaled by 16 for integer Floyd-Steinberg diffusion (reused across rows)
     let cur_er: Vec<i32> = Vec.filled<i32>(width, 0i32)
     let cur_eg: Vec<i32> = Vec.filled<i32>(width, 0i32)
     let cur_eb: Vec<i32> = Vec.filled<i32>(width, 0i32)
@@ -383,12 +389,12 @@ pub fn map_and_dither(
             let tr = clamp_i32(rgb_r(px) + (cur_er[x] / 16i32), 0i32, 255i32)
             let tg = clamp_i32(rgb_g(px) + (cur_eg[x] / 16i32), 0i32, 255i32)
             let tb = clamp_i32(rgb_b(px) + (cur_eb[x] / 16i32), 0i32, 255i32)
-            let packed = pack_rgb(Rgb { r: tr.to_u8(), g: tg.to_u8(), b: tb.to_u8() })
+            let packed = 0xFF000000u32 | (tr.to_u32() << 16) | (tg.to_u32() << 8) | tb.to_u32()
             let exact = lut.lookup(packed)
             let idx_u64 = if exact >= 0 {
                 exact.to_u64()
             } else {
-                nearest_rgb(cols, tr.to_u8(), tg.to_u8(), tb.to_u8(), trans_idx)
+                nearest_rgb_cached(cols, packed, tr.to_u8(), tg.to_u8(), tb.to_u8(), trans_idx, mut cache)
             }
             out[p] = idx_u64.to_u8()
             let chosen = cols[idx_u64]
@@ -416,14 +422,151 @@ pub fn map_and_dither(
                 }
             }
         }
-        cur_er = nxt_er
-        cur_eg = nxt_eg
-        cur_eb = nxt_eb
-        nxt_er = Vec.filled<i32>(width, 0i32)
-        nxt_eg = Vec.filled<i32>(width, 0i32)
-        nxt_eb = Vec.filled<i32>(width, 0i32)
+        let tmp_r = cur_er; cur_er = nxt_er; nxt_er = tmp_r
+        let tmp_g = cur_eg; cur_eg = nxt_eg; nxt_eg = tmp_g
+        let tmp_b = cur_eb; cur_eb = nxt_eb; nxt_eb = tmp_b
     }
     out
+}
+
+/// Maps RGBA pixels to palette indices, optionally applying Floyd-Steinberg error diffusion.
+pub fn map_and_dither(
+    pixels: [u32],
+    width: u64,
+    height: u64,
+    ct: ColorTable,
+    dither: bool,
+    trans_idx: Option<u8>,
+) -> Vec<u8> {
+    let cols = ct.colors.view_of()
+    let lut = PaletteLut.from_colors_skip(cols, trans_idx)
+    let cache = RgbCache.new()
+    map_and_dither_reuse(pixels, width, height, cols, dither, trans_idx, lut, mut cache)
+}
+
+@overflow(wrap)
+priv fn reduce_gif_colors_indexed(gif: GifFile, target_colors: u64, method: ColorMethod) -> GifFile fails { GifError } {
+    let gct = match gif.screen.global_color_table {
+        .Some(c) => c,
+        .None => fail .NoColorTable,
+    }
+    let gcols = gct.colors.view_of()
+    let gct_len = gcols.len()
+    let dec_scratch = LzwDecodeScratch.new()
+    let enc_scratch = LzwEncodeScratch.new()
+    let dec_out: Vec<u8> = []
+    let counts_by_idx: Vec<u64> = Vec.filled<u64>(gct_len, 0u64)
+    let any_trans = false
+
+    // Pass 1: count color frequencies directly from decoded frame indices (L1 cache, no RGBA)
+    for frame in gif.frames {
+        let gce = gce_or_default(frame.gce, 0u8)
+        let fw = frame.width.to_u64()
+        let fh = frame.height.to_u64()
+        let total = fw * fh
+        let inter = decode_frame_into(frame, mut dec_scratch, mut dec_out)?
+        let idx: [u8] = if frame.interlaced { inter.view_of() } else { dec_out.view_of()[0..total] }
+        let ti_u16: u16 = match gce.transparent_index { .Some(t) => t.to_u16(), .None => 0xFFFFu16 }
+        for p in 0..total {
+            let b = idx[p]
+            if b.to_u16() == ti_u16 {
+                any_trans = true
+            } else {
+                let bu = b.to_u64()
+                if bu < gct_len {
+                    counts_by_idx[bu] = counts_by_idx[bu] + 1u64
+                }
+            }
+        }
+    }
+
+    // Build deduplicated opaque histogram over at most 256 GCT entries
+    let uniq: Vec<u32> = Vec.with_capacity<u32>(gct_len)
+    let counts: Vec<u64> = Vec.with_capacity<u64>(gct_len)
+    for i in 0..gct_len {
+        let c = counts_by_idx[i]
+        if c == 0u64 { continue }
+        let px = pack_rgb(gcols[i])
+        let found = false
+        for j in 0..uniq.len() {
+            if uniq[j] == px {
+                counts[j] = counts[j] + c
+                found = true
+                break
+            }
+        }
+        if !found {
+            uniq.push(px)
+            counts.push(c)
+        }
+    }
+
+    let max_opaque = if any_trans { target_colors - 1u64 } else { target_colors }
+    let base_ct = quantize_histogram(uniq.view_of(), counts.view_of(), max_opaque, method)
+    let pal = base_ct.colors
+    let trans_idx: Option<u8> = if any_trans {
+        let ti = pal.len().to_u8()
+        pal.push(Rgb { r: 0u8, g: 0u8, b: 0u8 })
+        .Some(ti)
+    } else {
+        .None
+    }
+    if pal.len() < 2u64 {
+        pal.push(Rgb { r: 0u8, g: 0u8, b: 0u8 })
+    }
+    let out_gct = ColorTable { colors: pal }
+    let out_cols = out_gct.colors.view_of()
+    let min_cs = min_code_size_for_colors(out_gct.len())
+
+    // Build 256-entry index remap table once (at most 256 nearest_rgb calls total!)
+    let remap: Vec<u8> = Vec.with_capacity<u8>(gct_len)
+    for i in 0..gct_len {
+        let c = gcols[i]
+        remap.push(nearest_rgb(out_cols, c.r, c.g, c.b, trans_idx).to_u8())
+    }
+    let ti_out_u8 = trans_idx ?? 0u8
+
+    // Pass 2: remap each frame's sub-rectangle directly through the 256-byte LUT and LZW-encode
+    let out_frames: Vec<Frame> = Vec.with_capacity<Frame>(gif.frames.len())
+    let mapped: Vec<u8> = []
+    for frame in gif.frames {
+        let gce = gce_or_default(frame.gce, 0u8)
+        let fw = frame.width.to_u64()
+        let fh = frame.height.to_u64()
+        let total = fw * fh
+        let inter = decode_frame_into(frame, mut dec_scratch, mut dec_out)?
+        let idx: [u8] = if frame.interlaced { inter.view_of() } else { dec_out.view_of()[0..total] }
+        let ti_u16: u16 = match gce.transparent_index { .Some(t) => t.to_u16(), .None => 0xFFFFu16 }
+        let f_has_trans = false
+        mapped.clear()
+        mapped.reserve(total)
+        for p in 0..total {
+            let b = idx[p]
+            if b.to_u16() == ti_u16 {
+                f_has_trans = true
+                mapped.push(ti_out_u8)
+            } else {
+                let bu = b.to_u64()
+                mapped.push(if bu < gct_len { remap[bu] } else { 0u8 })
+            }
+        }
+        let ti_opt: Option<u8> = if f_has_trans { trans_idx } else { .None }
+        let raw_sub = lzw_encode_sub_blocks_reuse(min_cs, mapped.view_of(), mut enc_scratch)?
+        out_frames.push(make_frame(
+            frame.left, frame.top, frame.width, frame.height, false, false,
+            .None,
+            make_gce_opt(gce.delay_cs, gce.disposal, gce.user_input, ti_opt),
+            frame.leading_extensions.view_of(),
+            min_cs, move raw_sub,
+        ))
+    }
+
+    let out_gct_len = out_gct.len()
+    let res = build_result_gif(gif, move .Some(out_gct), move out_frames)
+    if res.screen.bg_color_index.to_u64() >= out_gct_len {
+        res.screen.bg_color_index = 0u8
+    }
+    res
 }
 
 /// Reduces an entire GIF to a shared global color table of at most `target_colors` entries.
@@ -433,6 +576,9 @@ pub fn reduce_gif_colors(gif: GifFile, target_colors: u64, dither: bool, method:
     }
     if gif.frames.is_empty() {
         return build_result_gif(gif, move clone_color_table_opt(gif.screen.global_color_table), move [])
+    }
+    if !dither && can_use_indexed(gif) {
+        return reduce_gif_colors_indexed(gif, target_colors, method)?
     }
 
     let sw = gif.screen.width.to_u64()
@@ -465,14 +611,23 @@ pub fn reduce_gif_colors(gif: GifFile, target_colors: u64, dither: bool, method:
         pal.push(Rgb { r: 0u8, g: 0u8, b: 0u8 })
     }
     let out_gct = ColorTable { colors: pal }
+    let gct_cols = out_gct.colors.view_of()
     let min_cs = min_code_size_for_colors(out_gct.len())
     let enc_scratch = LzwEncodeScratch.new()
+    let map_lut = PaletteLut.from_colors_skip(gct_cols, trans_idx)
+    let map_cache = RgbCache.new()
+    let cached_ti: Option<u8> = trans_idx
     let out_frames: Vec<Frame> = Vec.with_capacity<Frame>(rendered.len())
 
     for rf in rendered {
         let ht = has_transparent_pixel(rf.pixels.view_of())
         let ti_opt: Option<u8> = if ht { trans_idx } else { .None }
-        let idx = map_and_dither(rf.pixels.view_of(), sw, sh, out_gct, dither, ti_opt)
+        if ti_opt != cached_ti {
+            map_lut = PaletteLut.from_colors_skip(gct_cols, ti_opt)
+            map_cache.clear()
+            cached_ti = ti_opt
+        }
+        let idx = map_and_dither_reuse(rf.pixels.view_of(), sw, sh, gct_cols, dither, ti_opt, map_lut, mut map_cache)
         let raw_sub = lzw_encode_sub_blocks_reuse(min_cs, idx.view_of(), mut enc_scratch)?
         out_frames.push(make_frame(
             0u16, 0u16, gif.screen.width, gif.screen.height, false, false,
@@ -491,19 +646,19 @@ pub fn reduce_gif_colors(gif: GifFile, target_colors: u64, dither: bool, method:
     res
 }
 
-priv struct RgbCache {
+pub struct RgbCache {
     keys: Vec<u32>
     vals: Vec<u8>
 }
 
-priv fn RgbCache.new() -> RgbCache {
+pub fn RgbCache.new() -> RgbCache {
     RgbCache {
         keys: Vec.filled<u32>(4096u64, 0u32),
         vals: Vec.filled<u8>(4096u64, 0u8),
     }
 }
 
-priv fn RgbCache.clear(mut c: RgbCache) {
+pub fn RgbCache.clear(mut c: RgbCache) {
     for i in 0..4096u64 {
         c.keys[i] = 0u32
     }
@@ -585,6 +740,7 @@ priv fn build_gray_nearest_lut(glut: [i32]) -> Vec<u8> {
     out
 }
 
+@overflow(wrap)
 priv fn lossy_encode_indices(
     src_idx: [u8],
     width: u64,
