@@ -1703,6 +1703,65 @@ priv fn optimize_rgba_nodisp(gif: GifFile, level: u8, keep_empty: bool) -> Optio
     .Some(result)
 }
 
+/// Fast path for transparent, non-interlaced `disposal == 3` (`previous`) animations whose
+/// frame rectangles shift across frames (so frames cannot collapse onto a static `disposal == 1`
+/// canvas without leaving stale pixels behind). Preserves exact pixels, timing, palettes,
+/// and extensions while avoiding redundant full-screen RGBA compositing and re-encoding.
+priv fn try_optimize_disposed_independent(gif: GifFile, level: u8) -> Option<GifFile> fails { GifError } {
+    let n = gif.frames.len()
+    if n < 2 {
+        return .None
+    }
+    let sw = gif.screen.width.to_u64()
+    let sh = gif.screen.height.to_u64()
+    let any_shifted = false
+    let prev_l = gif.frames[0].left
+    let prev_t = gif.frames[0].top
+    let prev_w = gif.frames[0].width
+    let prev_h = gif.frames[0].height
+    for i in 0..n {
+        let f = gif.frames[i]
+        if f.interlaced {
+            return .None
+        }
+        let gce = gce_or_default(f.gce, 0u8)
+        if i + 1 < n && gce.disposal != 3u8 {
+            return .None
+        }
+        if gce.transparent_index.is_none() {
+            return .None
+        }
+        if f.width.to_u64() == 0u64 || f.height.to_u64() == 0u64 {
+            return .None
+        }
+        if f.left.to_u64() + f.width.to_u64() > sw || f.top.to_u64() + f.height.to_u64() > sh {
+            return .None
+        }
+        if i > 0 && (f.left != prev_l || f.top != prev_t || f.width != prev_w || f.height != prev_h) {
+            any_shifted = true
+        }
+        prev_l = f.left
+        prev_t = f.top
+        prev_w = f.width
+        prev_h = f.height
+    }
+    if !any_shifted {
+        return .None
+    }
+    let out_frames: Vec<Frame> = Vec.with_capacity<Frame>(n)
+    for i in 0..n {
+        let f = gif.frames[i]
+        let gce = gce_or_default(f.gce, 0u8)
+        let disp: u8 = if i + 1 < n { 2u8 } else { gce.disposal }
+        out_frames.push(copy_frame_with_gce(f, disp, gce.user_input, gce.transparent_index, gce.delay_cs))
+    }
+    let result = build_result_gif(gif, move clone_color_table_opt(gif.screen.global_color_table), move out_frames)
+    if level >= 2 {
+        promote_shared_lct_to_gct(mut result)
+    }
+    .Some(result)
+}
+
 /// Optimizes a GIF using changed bounding sub-rectangles (`level = 1`),
 /// transparency masking + trailing palette trim (`level = 2`), and
 /// multi-strategy candidate selection + palette compaction (`level = 3`).
@@ -1722,6 +1781,8 @@ pub fn optimize_gif(gif: GifFile, level: u8, keep_empty: bool) -> GifFile fails 
         if optimize_rgba_nodisp(gif, level, keep_empty)? is .Some(fast_res) {
             return fast_res
         }
+    } else if try_optimize_disposed_independent(gif, level)? is .Some(fast_res) {
+        return fast_res
     }
     let sw = gif.screen.width.to_u64()
     let sh = gif.screen.height.to_u64()
