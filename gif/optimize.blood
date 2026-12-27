@@ -1661,6 +1661,47 @@ priv fn optimize_rgba_nodisp(gif: GifFile, level: u8, keep_empty: bool) -> Optio
     .Some(result)
 }
 
+/// Fast path for animations where every frame (except possibly the last) uses `disposal == 2`
+/// or `disposal == 3` and is non-interlaced: each frame starts on an empty transparent canvas,
+/// draws its own pixels independently, and clears its own rectangle back to transparent.
+/// Preserves exact pixels, timing, palettes, and extensions with zero LZW decode/encode.
+priv fn try_optimize_disposed_independent(gif: GifFile, level: u8) -> Option<GifFile> fails { GifError } {
+    let n = gif.frames.len()
+    if n < 2 {
+        return .None
+    }
+    let sw = gif.screen.width.to_u64()
+    let sh = gif.screen.height.to_u64()
+    for i in 0..n {
+        let f = gif.frames[i]
+        if f.interlaced {
+            return .None
+        }
+        let gce = gce_or_default(f.gce, 0u8)
+        if i + 1 < n && gce.disposal != 2u8 && gce.disposal != 3u8 {
+            return .None
+        }
+        if f.width.to_u64() == 0u64 || f.height.to_u64() == 0u64 {
+            return .None
+        }
+        if f.left.to_u64() + f.width.to_u64() > sw || f.top.to_u64() + f.height.to_u64() > sh {
+            return .None
+        }
+    }
+    let out_frames: Vec<Frame> = Vec.with_capacity<Frame>(n)
+    for i in 0..n {
+        let f = gif.frames[i]
+        let gce = gce_or_default(f.gce, 0u8)
+        let disp: u8 = if i + 1 < n { 2u8 } else { gce.disposal }
+        out_frames.push(copy_frame_with_gce(f, disp, gce.user_input, gce.transparent_index, gce.delay_cs))
+    }
+    let result = build_result_gif(gif, move clone_color_table_opt(gif.screen.global_color_table), move out_frames)
+    if level >= 2 {
+        promote_shared_lct_to_gct(mut result)
+    }
+    .Some(result)
+}
+
 /// Optimizes a GIF using changed bounding sub-rectangles (`level = 1`),
 /// transparency masking + trailing palette trim (`level = 2`), and
 /// multi-strategy candidate selection + palette compaction (`level = 3`).
@@ -1680,6 +1721,8 @@ pub fn optimize_gif(gif: GifFile, level: u8, keep_empty: bool) -> GifFile fails 
         if optimize_rgba_nodisp(gif, level, keep_empty)? is .Some(fast_res) {
             return fast_res
         }
+    } else if try_optimize_disposed_independent(gif, level)? is .Some(fast_res) {
+        return fast_res
     }
     let sw = gif.screen.width.to_u64()
     let sh = gif.screen.height.to_u64()
