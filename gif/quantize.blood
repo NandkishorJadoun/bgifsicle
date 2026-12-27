@@ -543,7 +543,7 @@ priv fn add_weighted_color_into(
 }
 
 @overflow(wrap)
-priv fn reduce_gif_colors_indexed(gif: GifFile, target_colors: u64, method: ColorMethod) -> GifFile fails { GifError } {
+priv fn reduce_gif_colors_indexed(gif: GifFile, target_colors: u64, dither: bool, method: ColorMethod) -> GifFile fails { GifError } {
     let dec_scratch = LzwDecodeScratch.new()
     let enc_scratch = LzwEncodeScratch.new()
     let dec_out: Vec<u8> = []
@@ -668,9 +668,15 @@ priv fn reduce_gif_colors_indexed(gif: GifFile, target_colors: u64, method: Colo
     let lct_remap: Vec<u8> = Vec.filled<u8>(256u64, 0u8)
     let ti_out_u8 = trans_idx ?? 0u8
 
-    // Pass 2: remap each frame's sub-rectangle directly through a 256-byte LUT and LZW-encode
+    // Pass 2: remap each frame's sub-rectangle directly through a 256-byte LUT (or sub-rect Floyd-Steinberg) and LZW-encode
     let out_frames: Vec<Frame> = Vec.with_capacity<Frame>(gif.frames.len())
     let mapped: Vec<u8> = []
+    let cur_er: Vec<i32> = []
+    let cur_eg: Vec<i32> = []
+    let cur_eb: Vec<i32> = []
+    let nxt_er: Vec<i32> = []
+    let nxt_eg: Vec<i32> = []
+    let nxt_eb: Vec<i32> = []
     for fi in 0..gif.frames.len() {
         let frame = gif.frames[fi]
         let gce = gce_or_default(frame.gce, 0u8)
@@ -685,45 +691,128 @@ priv fn reduce_gif_colors_indexed(gif: GifFile, target_colors: u64, method: Colo
             if frame.interlaced { inter.view_of() } else { dec_out.view_of()[0..total] }
         }
         let ti_u16: u16 = match gce.transparent_index { .Some(t) => t.to_u16(), .None => 0xFFFFu16 }
-        let remap_slice: [u8] = match frame.local_color_table {
-            .Some(lct) => {
-                let lcols = lct.colors.view_of()
-                let llen = lcols.len()
-                for i in 0..llen {
-                    let c = lcols[i]
-                    let packed = pack_rgb(c)
+        let f_has_trans = false
+        if dither {
+            let src_ct = match active_color_table(frame, gif.screen.global_color_table) {
+                .Some(c) => c,
+                .None => fail .NoColorTable,
+            }
+            let src_cols = src_ct.colors.view_of()
+            let src_len = src_cols.len()
+            if mapped.len() < total {
+                mapped = Vec.filled<u8>(total, 0u8)
+            }
+            if cur_er.len() < fw {
+                cur_er = Vec.filled<i32>(fw, 0i32)
+                cur_eg = Vec.filled<i32>(fw, 0i32)
+                cur_eb = Vec.filled<i32>(fw, 0i32)
+                nxt_er = Vec.filled<i32>(fw, 0i32)
+                nxt_eg = Vec.filled<i32>(fw, 0i32)
+                nxt_eb = Vec.filled<i32>(fw, 0i32)
+            } else {
+                for x in 0..fw {
+                    cur_er[x] = 0i32
+                    cur_eg[x] = 0i32
+                    cur_eb[x] = 0i32
+                }
+            }
+            for y in 0..fh {
+                let row = y * fw
+                for x in 0..fw {
+                    nxt_er[x] = 0i32
+                    nxt_eg[x] = 0i32
+                    nxt_eb[x] = 0i32
+                }
+                for x in 0..fw {
+                    let p = row + x
+                    let b = idx[p]
+                    if b.to_u16() == ti_u16 {
+                        f_has_trans = true
+                        mapped[p] = ti_out_u8
+                        continue
+                    }
+                    let bu = b.to_u64()
+                    let sc = if bu < src_len { src_cols[bu] } else { Rgb { r: 0u8, g: 0u8, b: 0u8 } }
+                    let tr = clamp_i32(sc.r.to_i32() + (cur_er[x] / 16i32), 0i32, 255i32)
+                    let tg = clamp_i32(sc.g.to_i32() + (cur_eg[x] / 16i32), 0i32, 255i32)
+                    let tb = clamp_i32(sc.b.to_i32() + (cur_eb[x] / 16i32), 0i32, 255i32)
+                    let packed = 0xFF000000u32 | (tr.to_u32() << 16) | (tg.to_u32() << 8) | tb.to_u32()
                     let exact = out_lut.lookup(packed)
-                    lct_remap[i] = if exact >= 0 {
-                        exact.to_u8()
+                    let oi = if exact >= 0 && !(trans_idx.is_some() && exact.to_u8() == ti_out_u8) {
+                        exact.to_u64()
                     } else {
-                        nearest_rgb_cached(out_cols, packed, c.r, c.g, c.b, trans_idx, mut map_cache).to_u8()
+                        nearest_rgb_cached(out_cols, packed, tr.to_u8(), tg.to_u8(), tb.to_u8(), trans_idx, mut map_cache)
+                    }
+                    mapped[p] = oi.to_u8()
+                    let chosen = out_cols[oi]
+                    let err_r = clamp_i32(tr - chosen.r.to_i32(), -64i32, 64i32)
+                    let err_g = clamp_i32(tg - chosen.g.to_i32(), -64i32, 64i32)
+                    let err_b = clamp_i32(tb - chosen.b.to_i32(), -64i32, 64i32)
+                    if x + 1u64 < fw {
+                        cur_er[x + 1u64] = cur_er[x + 1u64] + err_r * 7i32
+                        cur_eg[x + 1u64] = cur_eg[x + 1u64] + err_g * 7i32
+                        cur_eb[x + 1u64] = cur_eb[x + 1u64] + err_b * 7i32
+                    }
+                    if y + 1u64 < fh {
+                        if x > 0u64 {
+                            nxt_er[x - 1u64] = nxt_er[x - 1u64] + err_r * 3i32
+                            nxt_eg[x - 1u64] = nxt_eg[x - 1u64] + err_g * 3i32
+                            nxt_eb[x - 1u64] = nxt_eb[x - 1u64] + err_b * 3i32
+                        }
+                        nxt_er[x] = nxt_er[x] + err_r * 5i32
+                        nxt_eg[x] = nxt_eg[x] + err_g * 5i32
+                        nxt_eb[x] = nxt_eb[x] + err_b * 5i32
+                        if x + 1u64 < fw {
+                            nxt_er[x + 1u64] = nxt_er[x + 1u64] + err_r
+                            nxt_eg[x + 1u64] = nxt_eg[x + 1u64] + err_g
+                            nxt_eb[x + 1u64] = nxt_eb[x + 1u64] + err_b
+                        }
                     }
                 }
-                lct_remap.view_of()[0..llen]
-            },
-            .None => gct_remap.view_of(),
-        }
-        let ct_len = remap_slice.len()
-        let f_has_trans = false
-        if gce.transparent_index.is_none() && ct_len == 256u64 {
-            if mapped.len() < total {
-                mapped = Vec.filled<u8>(total, 0u8)
-            }
-            for p in 0..total {
-                mapped[p] = remap_slice[idx[p].to_u64()]
+                let tmp_r = cur_er; cur_er = nxt_er; nxt_er = tmp_r
+                let tmp_g = cur_eg; cur_eg = nxt_eg; nxt_eg = tmp_g
+                let tmp_b = cur_eb; cur_eb = nxt_eb; nxt_eb = tmp_b
             }
         } else {
-            if mapped.len() < total {
-                mapped = Vec.filled<u8>(total, 0u8)
+            let remap_slice: [u8] = match frame.local_color_table {
+                .Some(lct) => {
+                    let lcols = lct.colors.view_of()
+                    let llen = lcols.len()
+                    for i in 0..llen {
+                        let c = lcols[i]
+                        let packed = pack_rgb(c)
+                        let exact = out_lut.lookup(packed)
+                        lct_remap[i] = if exact >= 0 {
+                            exact.to_u8()
+                        } else {
+                            nearest_rgb_cached(out_cols, packed, c.r, c.g, c.b, trans_idx, mut map_cache).to_u8()
+                        }
+                    }
+                    lct_remap.view_of()[0..llen]
+                },
+                .None => gct_remap.view_of(),
             }
-            for p in 0..total {
-                let b = idx[p]
-                if b.to_u16() == ti_u16 {
-                    f_has_trans = true
-                    mapped[p] = ti_out_u8
-                } else {
-                    let bu = b.to_u64()
-                    mapped[p] = if bu < ct_len { remap_slice[bu] } else { 0u8 }
+            let ct_len = remap_slice.len()
+            if gce.transparent_index.is_none() && ct_len == 256u64 {
+                if mapped.len() < total {
+                    mapped = Vec.filled<u8>(total, 0u8)
+                }
+                for p in 0..total {
+                    mapped[p] = remap_slice[idx[p].to_u64()]
+                }
+            } else {
+                if mapped.len() < total {
+                    mapped = Vec.filled<u8>(total, 0u8)
+                }
+                for p in 0..total {
+                    let b = idx[p]
+                    if b.to_u16() == ti_u16 {
+                        f_has_trans = true
+                        mapped[p] = ti_out_u8
+                    } else {
+                        let bu = b.to_u64()
+                        mapped[p] = if bu < ct_len { remap_slice[bu] } else { 0u8 }
+                    }
                 }
             }
         }
@@ -754,8 +843,8 @@ pub fn reduce_gif_colors(gif: GifFile, target_colors: u64, dither: bool, method:
     if gif.frames.is_empty() {
         return build_result_gif(gif, move clone_color_table_opt(gif.screen.global_color_table), move [])
     }
-    if !dither && all_frames_have_ct(gif) {
-        return reduce_gif_colors_indexed(gif, target_colors, method)?
+    if all_frames_have_ct(gif) {
+        return reduce_gif_colors_indexed(gif, target_colors, dither, method)?
     }
 
     let sw = gif.screen.width.to_u64()
