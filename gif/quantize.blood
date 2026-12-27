@@ -554,6 +554,21 @@ priv fn reduce_gif_colors_indexed(gif: GifFile, target_colors: u64, method: Colo
     let ht_vals: Vec<u32> = Vec.filled<u32>(4096u64, 0u32)
     let any_trans = false
 
+    let cached_frames: Vec<Vec<u8>> = []
+    let use_cache = true
+    let total_cached: u64 = 0u64
+    for f in gif.frames {
+        let fpx = f.width.to_u64() * f.height.to_u64()
+        if total_cached + fpx > 16_777_216u64 {
+            use_cache = false
+            break
+        }
+        total_cached = total_cached + fpx
+    }
+    if use_cache {
+        cached_frames = Vec.with_capacity<Vec<u8>>(gif.frames.len())
+    }
+
     // Pass 1: count color frequencies directly from decoded frame sub-rects (supports GCT & LCT)
     for frame in gif.frames {
         let ct = match active_color_table(frame, gif.screen.global_color_table) {
@@ -566,8 +581,19 @@ priv fn reduce_gif_colors_indexed(gif: GifFile, target_colors: u64, method: Colo
         let fw = frame.width.to_u64()
         let fh = frame.height.to_u64()
         let total = fw * fh
-        let inter = decode_frame_into(frame, mut dec_scratch, mut dec_out)?
-        let idx: [u8] = if frame.interlaced { inter.view_of() } else { dec_out.view_of()[0..total] }
+        let frame_buf: Vec<u8> = if use_cache && !frame.interlaced { Vec.filled<u8>(total, 0u8) } else { [] }
+        let inter = if use_cache && !frame.interlaced {
+            decode_frame_into(frame, mut dec_scratch, mut frame_buf)?
+        } else {
+            decode_frame_into(frame, mut dec_scratch, mut dec_out)?
+        }
+        let idx: [u8] = if use_cache && !frame.interlaced {
+            frame_buf.view_of()[0..total]
+        } else if frame.interlaced {
+            inter.view_of()
+        } else {
+            dec_out.view_of()[0..total]
+        }
         let ti_u16: u16 = match gce.transparent_index { .Some(t) => t.to_u16(), .None => 0xFFFFu16 }
         for i in 0..ct_len {
             counts_by_idx[i] = 0u64
@@ -594,6 +620,13 @@ priv fn reduce_gif_colors_indexed(gif: GifFile, target_colors: u64, method: Colo
             let c = counts_by_idx[i]
             if c > 0u64 {
                 add_weighted_color_into(pack_rgb(cols[i]), c, mut uniq, mut counts, mut ht_keys, mut ht_vals)
+            }
+        }
+        if use_cache {
+            if frame.interlaced {
+                cached_frames.push(inter)
+            } else {
+                cached_frames.push(frame_buf)
             }
         }
     }
@@ -638,13 +671,19 @@ priv fn reduce_gif_colors_indexed(gif: GifFile, target_colors: u64, method: Colo
     // Pass 2: remap each frame's sub-rectangle directly through a 256-byte LUT and LZW-encode
     let out_frames: Vec<Frame> = Vec.with_capacity<Frame>(gif.frames.len())
     let mapped: Vec<u8> = []
-    for frame in gif.frames {
+    for fi in 0..gif.frames.len() {
+        let frame = gif.frames[fi]
         let gce = gce_or_default(frame.gce, 0u8)
         let fw = frame.width.to_u64()
         let fh = frame.height.to_u64()
         let total = fw * fh
-        let inter = decode_frame_into(frame, mut dec_scratch, mut dec_out)?
-        let idx: [u8] = if frame.interlaced { inter.view_of() } else { dec_out.view_of()[0..total] }
+        let inter: Vec<u8> = []
+        let idx: [u8] = if use_cache {
+            cached_frames[fi].view_of()
+        } else {
+            inter = decode_frame_into(frame, mut dec_scratch, mut dec_out)?
+            if frame.interlaced { inter.view_of() } else { dec_out.view_of()[0..total] }
+        }
         let ti_u16: u16 = match gce.transparent_index { .Some(t) => t.to_u16(), .None => 0xFFFFu16 }
         let remap_slice: [u8] = match frame.local_color_table {
             .Some(lct) => {
@@ -791,13 +830,13 @@ pub struct RgbCache {
 
 pub fn RgbCache.new() -> RgbCache {
     RgbCache {
-        keys: Vec.filled<u32>(4096u64, 0u32),
-        vals: Vec.filled<u8>(4096u64, 0u8),
+        keys: Vec.filled<u32>(16384u64, 0u32),
+        vals: Vec.filled<u8>(16384u64, 0u8),
     }
 }
 
 pub fn RgbCache.clear(mut c: RgbCache) {
-    for i in 0..4096u64 {
+    for i in 0..16384u64 {
         c.keys[i] = 0u32
     }
 }
@@ -812,7 +851,7 @@ priv fn nearest_rgb_cached(
     skip_idx: Option<u8>,
     mut cache: RgbCache,
 ) -> u64 {
-    let slot: u64 = ((packed * 2654435761u32) >> 20).to_u64() & 4095u64
+    let slot: u64 = ((packed * 2654435761u32) >> 18).to_u64() & 16383u64
     if cache.keys[slot] == packed {
         let hit = cache.vals[slot]
         if !(skip_idx.is_some() && hit == (skip_idx ?? 0u8)) {
@@ -836,7 +875,7 @@ priv fn nearest_rgb_gamma_cached(
     glut: [i32],
     mut cache: RgbCache,
 ) -> u64 {
-    let slot: u64 = ((packed * 2654435761u32) >> 20).to_u64() & 4095u64
+    let slot: u64 = ((packed * 2654435761u32) >> 18).to_u64() & 16383u64
     if cache.keys[slot] == packed {
         let hit = cache.vals[slot]
         if !(skip_idx.is_some() && hit == (skip_idx ?? 0u8)) {

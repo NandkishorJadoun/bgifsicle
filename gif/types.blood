@@ -223,28 +223,29 @@ pub fn color_table_byte_len(ct: ColorTable) -> u64 {
 
 @overflow(wrap)
 pub fn nearest_rgb(colors: [Rgb], r: u8, g: u8, b: u8, skip_idx: Option<u8>) -> u64 {
-    let best_idx: u64 = 0
-    let best_dist: i64 = 1_000_000_000i64
-    let i: u64 = 0
-    for c in colors {
-        if skip_idx is .Some(sk) {
-            if i.to_u8() == sk {
-                i = i + 1
-                continue
-            }
+    let best_idx: u64 = 0u64
+    let best_dist: i32 = 1_000_000i32
+    let ri = r.to_i32()
+    let gi = g.to_i32()
+    let bi = b.to_i32()
+    let skip_i: u64 = match skip_idx { .Some(sk) => sk.to_u64(), .None => 0xFFFFu64 }
+    let n = colors.len()
+    for i in 0..n {
+        if i == skip_i {
+            continue
         }
-        let dr = c.r.to_i64() - r.to_i64()
-        let dg = c.g.to_i64() - g.to_i64()
-        let db = c.b.to_i64() - b.to_i64()
+        let c = colors[i]
+        let dr = c.r.to_i32() - ri
+        let dg = c.g.to_i32() - gi
+        let db = c.b.to_i32() - bi
         let d = dr * dr + dg * dg + db * db
         if d < best_dist {
             best_dist = d
             best_idx = i
-            if d == 0 {
+            if d == 0i32 {
                 break
             }
         }
-        i = i + 1
     }
     best_idx
 }

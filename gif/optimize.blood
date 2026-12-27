@@ -1552,6 +1552,7 @@ priv fn optimize_rgba_nodisp(gif: GifFile, level: u8, keep_empty: bool) -> Optio
 
     let canvas: Vec<u32> = Vec.filled<u32>(canvas_len, TRANSPARENT_PX)
     let dec_out: Vec<u8> = Vec.filled<u8>(canvas_len, 0u8)
+    let packed_ct: Vec<u32> = Vec.filled<u32>(256u64, 0xFF000000u32)
     let dec_scratch = LzwDecodeScratch.new()
     let enc_scratch = LzwEncodeScratch.new()
     let out_frames: Vec<Frame> = Vec.with_capacity<Frame>(gif.frames.len())
@@ -1563,6 +1564,9 @@ priv fn optimize_rgba_nodisp(gif: GifFile, level: u8, keep_empty: bool) -> Optio
         let .Some(ct) = ct_ref else { return .None }
         let cols = ct.colors.view_of()
         let ct_len = cols.len()
+        for ci in 0..ct_len {
+            packed_ct[ci] = pack_rgb(cols[ci])
+        }
         let fl = frame.left.to_u64()
         let ft = frame.top.to_u64()
         let fw = frame.width.to_u64()
@@ -1581,16 +1585,17 @@ priv fn optimize_rgba_nodisp(gif: GifFile, level: u8, keep_empty: bool) -> Optio
         let max_y: u64 = ft
         let found = false
         let y = ft
-        while y < y1 {
-            let srow = (y - ft) * fw
-            let drow = y * sw
-            let x = fl
-            while x < x1 {
-                let sidx = indices[srow + (x - fl)]
-                if sidx.to_u16() != trans_u16 {
-                    let su = sidx.to_u64()
-                    let px = if su < ct_len { pack_rgb(cols[su]) } else { 0xFF000000u32 }
-                    if canvas[drow + x] != px {
+        if level == 1u8 && gce.transparent_index.is_none() && ct_len == 256u64 {
+            // Single-pass diff + in-place canvas update for opaque 256-color -O1 frames
+            while y < y1 {
+                let srow = (y - ft) * fw
+                let drow = y * sw
+                let x = fl
+                while x < x1 {
+                    let px = packed_ct[indices[srow + (x - fl)].to_u64()]
+                    let di = drow + x
+                    if canvas[di] != px {
+                        canvas[di] = px
                         if !found {
                             min_x = x; max_x = x; min_y = y; max_y = y; found = true
                         } else {
@@ -1599,10 +1604,34 @@ priv fn optimize_rgba_nodisp(gif: GifFile, level: u8, keep_empty: bool) -> Optio
                             if y > max_y { max_y = y }
                         }
                     }
+                    x = x + 1u64
                 }
-                x = x + 1u64
+                y = y + 1u64
             }
-            y = y + 1u64
+        } else {
+            while y < y1 {
+                let srow = (y - ft) * fw
+                let drow = y * sw
+                let x = fl
+                while x < x1 {
+                    let sidx = indices[srow + (x - fl)]
+                    if sidx.to_u16() != trans_u16 {
+                        let su = sidx.to_u64()
+                        let px = if su < ct_len { packed_ct[su] } else { 0xFF000000u32 }
+                        if canvas[drow + x] != px {
+                            if !found {
+                                min_x = x; max_x = x; min_y = y; max_y = y; found = true
+                            } else {
+                                if x < min_x { min_x = x }
+                                if x > max_x { max_x = x }
+                                if y > max_y { max_y = y }
+                            }
+                        }
+                    }
+                    x = x + 1u64
+                }
+                y = y + 1u64
+            }
         }
 
         if !found {
@@ -1640,13 +1669,20 @@ priv fn optimize_rgba_nodisp(gif: GifFile, level: u8, keep_empty: bool) -> Optio
                 }
             }
             out_frames.push(best_frame)
-            composite_frame(mut canvas, sw, sh, frame, indices, .Some(clone_color_table(ct)), gce.transparent_index, false)
+            if !(level == 1u8 && gce.transparent_index.is_none() && ct_len == 256u64) {
+                composite_frame(mut canvas, sw, sh, frame, indices, .Some(clone_color_table(ct)), gce.transparent_index, false)
+            }
             continue
         }
 
-        // Bbox shrunk: clone only for candidate comparison, or fall back to standard path for safety
-        let cur_canvas = clone_u32_vec(canvas.view_of())
-        composite_frame(mut cur_canvas, sw, sh, frame, indices, .Some(clone_color_table(ct)), gce.transparent_index, false)
+        // Bbox shrunk: for level==1 opaque 256-color we already updated `canvas` in place
+        let cur_canvas: Vec<u32> = if level == 1u8 && gce.transparent_index.is_none() && ct_len == 256u64 {
+            clone_u32_vec(canvas.view_of())
+        } else {
+            let cc = clone_u32_vec(canvas.view_of())
+            composite_frame(mut cc, sw, sh, frame, indices, .Some(clone_color_table(ct)), gce.transparent_index, false)
+            cc
+        }
         let .Some(best_frame) = select_best_subrect_frame(
             frame, indices, .Some(clone_color_table(ct)), out_gct,
             cur_canvas.view_of(), canvas.view_of(), sw, sh,
