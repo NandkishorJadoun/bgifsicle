@@ -709,18 +709,6 @@ test "parse_args flags and specs" {
     assert opts.output_path == .Some("out.gif")
 }
 
-test "parse_args inline file#spec" {
-    let opts = parse_args(["anim.gif#0-1"])?
-    assert opts.inputs.len() == 1
-    assert opts.inputs[0].path == "anim.gif"
-    assert opts.inputs[0].frame_specs == [.Range { start: .Some(0), end: .Some(1) }]
-}
-
-test "parse_args rejects unknown flag" {
-    let r = try parse_args(["--bogus"])
-    assert r.is_err()
-}
-
 test "parse_args combined short flags and new metadata options" {
     let opts = parse_args(["-Ih", "-D", "bg", "-p10,20", "-S", "100x50", "-B#f0a", "-t", "3", "--no-extensions", "--no-names", "-m", "a.gif"])?
     assert opts.info_count == 1

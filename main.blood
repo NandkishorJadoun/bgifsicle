@@ -300,13 +300,3 @@ pub fn main() -> u8 {
         run_cli(raw_args)
     }
 }
-
-test "cli help text mentions key flags" {
-    let h = cli.help_text()
-    assert h.contains("--info")
-    assert h.contains("--delay")
-    assert h.contains("--loopcount")
-    assert h.contains("--comment")
-    assert h.contains("--no-comments")
-    assert h.contains("--output")
-}

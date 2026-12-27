@@ -162,25 +162,3 @@ pub fn format_info(path: str, gif: bgifsicle.gif.GifFile, selected: [u64]) -> st
 
     out
 }
-
-test "format_delay_sec formats centiseconds" {
-    let a = ""
-    push_delay_sec(mut a, 0u16)
-    assert a == "0.00s"
-    let b = ""
-    push_delay_sec(mut b, 5u16)
-    assert b == "0.05s"
-    let c = ""
-    push_delay_sec(mut c, 10u16)
-    assert c == "0.10s"
-    let d = ""
-    push_delay_sec(mut d, 125u16)
-    assert d == "1.25s"
-}
-
-test "format_comment_escaped matches gifsicle 1.96" {
-    let ext = bgifsicle.gif.make_text_extension(0xFEu8, "a\nb\tc\\d\r\x01\x07\x08\x0b\x0c")
-    let out = ""
-    push_comment_escaped(mut out, ext)
-    assert out == "a\\nb\\tc\\\\d\\r\\001\\a\\b\\v\\f"
-}

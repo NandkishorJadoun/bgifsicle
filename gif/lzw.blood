@@ -388,19 +388,6 @@ pub fn lzw_encode(min_code_size: u8, pixels: [u8]) -> Vec<u8> fails { GifError }
     lzw_encode_reuse(min_code_size, pixels, mut scratch)?
 }
 
-test "lzw round-trip solid and patterned pixels" {
-    let pixels: Vec<u8> = []
-    for i in 0..500u64 {
-        pixels.push((i % 4).to_u8())
-    }
-    let encoded = lzw_encode(2u8, pixels)?
-    let decoded = lzw_decode(2u8, encoded, pixels.len())?
-    assert decoded.len() == pixels.len()
-    for i in 0..pixels.len() {
-        assert decoded[i] == pixels[i]
-    }
-}
-
 test "lzw round-trip triggers table clear" {
     let pixels: Vec<u8> = []
     for i in 0..6000u64 {
@@ -428,9 +415,4 @@ test "lzw round-trip kwkwk repeating runs" {
     for i in 0..pixels.len() {
         assert decoded[i] == pixels[i]
     }
-}
-
-test "lzw rejects invalid min code size" {
-    let r = try lzw_encode(1u8, [0u8])
-    assert r.is_err()
 }

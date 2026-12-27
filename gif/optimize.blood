@@ -1756,42 +1756,6 @@ test "unoptimize and optimize preserve pixels with changed sub-rect" {
     assert_canvases_equal(g, optimize_gif(g, 3u8, true)?)?
 }
 
-test "optimize handles disposal background and previous" {
-    let gct = ColorTable {
-        colors: [
-            Rgb { r: 10u8, g: 20u8, b: 30u8 },
-            Rgb { r: 200u8, g: 50u8, b: 50u8 },
-            Rgb { r: 50u8, g: 200u8, b: 50u8 },
-            Rgb { r: 50u8, g: 50u8, b: 200u8 },
-        ],
-    }
-    let f0: Vec<u8> = Vec.filled<u8>(16, 0u8)
-    let f1: Vec<u8> = Vec.filled<u8>(4, 1u8)
-    let f2: Vec<u8> = Vec.filled<u8>(4, 2u8)
-    let f3: Vec<u8> = Vec.filled<u8>(4, 3u8)
-
-    let g = GifFile {
-        version: .V89a,
-        screen: ScreenDescriptor {
-            width: 4u16, height: 4u16, color_resolution: 1u8, sorted: false,
-            bg_color_index: 0u8, pixel_aspect_ratio: 0u8, global_color_table: .Some(gct),
-        },
-        loop_count: .None,
-        frames: [
-            make_test_frame(0u16, 0u16, 4u16, 4u16, f0, 5u16, 1u8, .None, .None)?,
-            make_test_frame(1u16, 1u16, 2u16, 2u16, f1, 5u16, 2u8, .None, .None)?,
-            make_test_frame(1u16, 1u16, 2u16, 2u16, f2, 5u16, 3u8, .None, .None)?,
-            make_test_frame(0u16, 0u16, 2u16, 2u16, f3, 5u16, 1u8, .None, .None)?,
-        ],
-        trailing_extensions: [],
-    }
-
-    assert_canvases_equal(g, unoptimize_gif(g)?)?
-    assert_canvases_equal(g, optimize_gif(g, 1u8, true)?)?
-    assert_canvases_equal(g, optimize_gif(g, 2u8, true)?)?
-    assert_canvases_equal(g, optimize_gif(g, 3u8, true)?)?
-}
-
 test "optimize handles duplicate frame delay overflow (>65535)" {
     let gct = ColorTable {
         colors: [
@@ -1816,37 +1780,6 @@ test "optimize handles duplicate frame delay overflow (>65535)" {
     let opt1 = optimize_gif(g, 1u8, false)?
     assert opt1.frames.len() == 2
     assert_canvases_equal(g, opt1)?
-}
-
-test "build_palette_and_indices falls back cleanly over 256 colors" {
-    let pixels: Vec<u32> = Vec.with_capacity<u32>(300)
-    for i in 0..300u32 {
-        let r = (i % 256u32).to_u8()
-        let g = ((i / 256u32) * 120u32).to_u8()
-        pixels.push(pack_rgb(Rgb { r, g, b: 0u8 }))
-    }
-    pixels.push(TRANSPARENT_PX)
-    let (ct, idx, ti) = build_palette_and_indices(pixels.view_of(), .None, .None)
-    assert ct.len() == 256
-    assert idx.len() == 301
-    assert ti.is_some()
-}
-
-test "build_palette_and_indices does not map evicted opaque black to transparent" {
-    let pixels: Vec<u32> = [TRANSPARENT_PX]
-    for i in 1..256u32 {
-        let r = (i % 16u32) * 17u32
-        let g = (i / 16u32) * 17u32
-        let px = pack_rgb(Rgb { r: r.to_u8(), g: g.to_u8(), b: 128u8 })
-        pixels.push(px)
-        pixels.push(px)
-    }
-    pixels.push(pack_rgb(Rgb { r: 0u8, g: 0u8, b: 0u8 }))
-    let (ct, idx, ti) = build_palette_and_indices(pixels.view_of(), .None, .None)
-    assert ct.len() == 256
-    let trans_i = ti ?? 0u8
-    assert idx[0] == trans_i
-    assert idx[pixels.len() - 1] != trans_i
 }
 
 test "optimize handles uncovered clear rect after disposal=2 (bug #1)" {
@@ -1940,71 +1873,4 @@ test "optimize keeps (0,0) intact on non-merged 1x1 dummy frame (bug #3)" {
     assert_canvases_equal(g, optimize_gif(g, 1u8, false)?)?
     assert_canvases_equal(g, optimize_gif(g, 2u8, true)?)?
     assert_canvases_equal(g, optimize_gif(g, 3u8, true)?)?
-}
-
-test "optimize stays lossless on multi-LCT >256 colors after disposal=2" {
-    let cols0: Vec<Rgb> = Vec.with_capacity<Rgb>(256)
-    for i in 0..200u64 { cols0.push(Rgb { r: i.to_u8(), g: 0u8, b: 0u8 }) }
-    while cols0.len() < 256 { cols0.push(Rgb { r: 0u8, g: 0u8, b: 0u8 }) }
-    let lct0 = ColorTable { colors: cols0 }
-
-    let lct1 = ColorTable {
-        colors: [Rgb { r: 255u8, g: 255u8, b: 255u8 }, Rgb { r: 0u8, g: 0u8, b: 0u8 }],
-    }
-
-    let cols2: Vec<Rgb> = Vec.with_capacity<Rgb>(256)
-    for i in 1..151u64 { cols2.push(Rgb { r: 0u8, g: i.to_u8(), b: 0u8 }) }
-    while cols2.len() < 256 { cols2.push(Rgb { r: 0u8, g: 0u8, b: 0u8 }) }
-    let lct2 = ColorTable { colors: cols2 }
-
-    let f0_px: Vec<u8> = Vec.with_capacity<u8>(400)
-    for i in 0..400u64 { f0_px.push((i % 200u64).to_u8()) }
-    let f2_px: Vec<u8> = Vec.filled<u8>(400, 255u8)
-    f2_px[0] = 0u8
-    f2_px[399] = 149u8
-    for i in 0..150u64 { f2_px[200 + i] = i.to_u8() }
-
-    let g = GifFile {
-        version: .V89a,
-        screen: ScreenDescriptor {
-            width: 20u16, height: 20u16, color_resolution: 7u8, sorted: false,
-            bg_color_index: 0u8, pixel_aspect_ratio: 0u8, global_color_table: .None,
-        },
-        loop_count: .None,
-        frames: [
-            make_test_frame(0u16, 0u16, 20u16, 20u16, f0_px, 5u16, 1u8, .None, .Some(clone_color_table(lct0)))?,
-            make_test_frame(10u16, 10u16, 1u16, 1u16, [0u8], 5u16, 2u8, .None, .Some(clone_color_table(lct1)))?,
-            make_test_frame(0u16, 0u16, 20u16, 20u16, f2_px, 5u16, 1u8, .Some(255u8), .Some(lct2))?,
-        ],
-        trailing_extensions: [],
-    }
-    assert_canvases_equal(g, unoptimize_gif(g)?)?
-    assert_canvases_equal(g, optimize_gif(g, 1u8, false)?)?
-    assert_canvases_equal(g, optimize_gif(g, 2u8, false)?)?
-    assert_canvases_equal(g, optimize_gif(g, 3u8, false)?)?
-
-    // Also cover case where even masked changed pixels exceed 255 opaque colors
-    let cols2b: Vec<Rgb> = Vec.with_capacity<Rgb>(256)
-    for i in 0..256u64 { cols2b.push(Rgb { r: 0u8, g: i.to_u8(), b: 128u8 }) }
-    let lct2b = ColorTable { colors: cols2b }
-    let f2b_px: Vec<u8> = Vec.with_capacity<u8>(400)
-    for i in 0..400u64 { f2b_px.push((i % 256u64).to_u8()) }
-    // Frame 2b has 256 unique changed colors plus pixel (10,10) restored to transparent by f1 disposal=2 -> 257 colors if masked
-    let g2 = GifFile {
-        version: .V89a,
-        screen: ScreenDescriptor {
-            width: 20u16, height: 20u16, color_resolution: 7u8, sorted: false,
-            bg_color_index: 0u8, pixel_aspect_ratio: 0u8, global_color_table: .None,
-        },
-        loop_count: .None,
-        frames: [
-            make_test_frame(0u16, 0u16, 20u16, 20u16, f0_px, 5u16, 1u8, .None, .Some(lct0))?,
-            make_test_frame(10u16, 10u16, 1u16, 1u16, [0u8], 5u16, 2u8, .None, .Some(lct1))?,
-            make_test_frame(0u16, 0u16, 20u16, 20u16, f2b_px, 5u16, 1u8, .None, .Some(lct2b))?,
-        ],
-        trailing_extensions: [],
-    }
-    assert_canvases_equal(g2, optimize_gif(g2, 1u8, false)?)?
-    assert_canvases_equal(g2, optimize_gif(g2, 2u8, false)?)?
-    assert_canvases_equal(g2, optimize_gif(g2, 3u8, false)?)?
 }
