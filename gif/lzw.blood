@@ -17,32 +17,40 @@ pub fn LzwDecodeScratch.new() -> LzwDecodeScratch {
     }
 }
 
-/// Reusable scratch buffers for `lzw_encode_reuse` with generation-stamped O(1) clears.
+/// Reusable scratch buffers for `lzw_encode_reuse` with single-word `u32` open-addressing table.
+/// Packs `(ent << 20) | (k << 12) | val` into one `u32` (`val` is always `>= 4`, so `0u32` means empty).
+/// `16384` slots = `64 KB` (single cache line per probe, `<= 25%` load factor).
 pub struct LzwEncodeScratch {
-    pub keys: Vec<u32>
-    pub vals: Vec<u16>
-    pub gen: u32
+    pub table: Vec<u32>
+    pub used: Vec<u16>
+    pub used_len: u64
+    pub blk: Vec<u8>
 }
 
 pub fn LzwEncodeScratch.new() -> LzwEncodeScratch {
     LzwEncodeScratch {
-        keys: Vec.filled<u32>(16384u64, 0u32),
-        vals: Vec.filled<u16>(16384u64, 0u16),
-        gen: 0u32,
+        table: Vec.filled<u32>(16384u64, 0u32),
+        used: Vec.filled<u16>(4096u64, 0u16),
+        used_len: 0u64,
+        blk: Vec.filled<u8>(256u64, 0u8),
     }
 }
 
-@overflow(wrap)
-priv fn next_encode_gen(mut scratch: LzwEncodeScratch) -> u32 {
-    if scratch.gen >= 4095u32 {
-        for i in 0..16384u64 {
-            scratch.keys[i] = 0u32
-        }
-        scratch.gen = 1u32
-    } else {
-        scratch.gen = scratch.gen + 1u32
+priv fn clear_encode_table(mut scratch: LzwEncodeScratch) {
+    let n = scratch.used_len
+    if n == 0u64 {
+        return
     }
-    scratch.gen << 20
+    if n < 1024u64 {
+        for i in 0..n {
+            scratch.table[scratch.used[i].to_u64()] = 0u32
+        }
+    } else {
+        for i in 0..16384u64 {
+            scratch.table[i] = 0u32
+        }
+    }
+    scratch.used_len = 0u64
 }
 
 /// Decodes GIF LZW directly from raw wire sub-blocks (`[len][bytes...]* 0x00`)
@@ -63,6 +71,9 @@ pub fn lzw_decode_raw_into(
     if expected_pixels == 0 {
         return 0u64
     }
+    if scratch.prefix.len() < 4096u64 || scratch.suffix.len() < 4096u64 || scratch.code_len.len() < 4096u64 {
+        fail .InvalidLzwData
+    }
     if out_buf.len() < expected_pixels {
         out_buf = Vec.filled<u8>(expected_pixels, 0u8)
     }
@@ -78,12 +89,15 @@ pub fn lzw_decode_raw_into(
     }
 
     let raw_pos: u64 = 0
+    let block_end: u64 = 0
     let raw_len: u64 = raw.len()
-    let block_rem: u64 = 0
     let bit_buf: u64 = 0
     let bit_count: u64 = 0
 
-    let code_size: u64 = min_code_size.to_u64() + 1
+    let init_cs: u64 = min_code_size.to_u64() + 1
+    let code_size: u64 = init_cs
+    let code_mask: u64 = (1u64 << init_cs) - 1
+    let next_limit: u64 = 1u64 << init_cs
     let next_code: u64 = end_code + 1
     let prev_code: i64 = -1i64
     let first_byte: u8 = 0u8
@@ -93,33 +107,44 @@ pub fn lzw_decode_raw_into(
         if out_pos >= expected_pixels {
             break
         }
-        while bit_count < code_size {
-            if block_rem == 0 {
-                if raw_pos >= raw_len {
-                    fail .InvalidLzwData
+        // Fast batched refill: grab 4 bytes at once when inside the current sub-block
+        if bit_count <= 32 && raw_pos + 4 <= block_end {
+            let b0 = raw[raw_pos].to_u64()
+            let b1 = raw[raw_pos + 1].to_u64()
+            let b2 = raw[raw_pos + 2].to_u64()
+            let b3 = raw[raw_pos + 3].to_u64()
+            bit_buf = bit_buf | ((b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)) << bit_count)
+            bit_count = bit_count + 32
+            raw_pos = raw_pos + 4
+        } else {
+            while bit_count < code_size {
+                if raw_pos >= block_end {
+                    if raw_pos >= raw_len {
+                        fail .InvalidLzwData
+                    }
+                    let blen = raw[raw_pos].to_u64()
+                    raw_pos = raw_pos + 1
+                    if blen == 0 {
+                        fail .InvalidLzwData
+                    }
+                    if raw_pos + blen > raw_len {
+                        fail .UnexpectedEof
+                    }
+                    block_end = raw_pos + blen
                 }
-                let blen = raw[raw_pos].to_u64()
+                bit_buf = bit_buf | (raw[raw_pos].to_u64() << bit_count)
+                bit_count = bit_count + 8
                 raw_pos = raw_pos + 1
-                if blen == 0 {
-                    fail .InvalidLzwData
-                }
-                if raw_pos + blen > raw_len {
-                    fail .UnexpectedEof
-                }
-                block_rem = blen
             }
-            bit_buf = bit_buf | (raw[raw_pos].to_u64() << bit_count)
-            bit_count = bit_count + 8
-            raw_pos = raw_pos + 1
-            block_rem = block_rem - 1
         }
-        let mask: u64 = (1u64 << code_size) - 1
-        let code: u64 = bit_buf & mask
+        let code: u64 = bit_buf & code_mask
         bit_buf = bit_buf >> code_size
         bit_count = bit_count - code_size
 
         if code == clear_code {
-            code_size = min_code_size.to_u64() + 1
+            code_size = init_cs
+            code_mask = (1u64 << init_cs) - 1
+            next_limit = 1u64 << init_cs
             next_code = end_code + 1
             prev_code = -1i64
             continue
@@ -150,8 +175,10 @@ pub fn lzw_decode_raw_into(
                 scratch.suffix[next_code] = b
                 scratch.code_len[next_code] = scratch.code_len[prev_code.to_u64()] + 1u16
                 next_code = next_code + 1
-                if next_code == (1u64 << code_size) && code_size < 12 {
+                if next_code == next_limit && code_size < 12 {
                     code_size = code_size + 1
+                    next_limit = next_limit << 1
+                    code_mask = next_limit - 1
                 }
             }
             prev_code = code.to_i64()
@@ -170,43 +197,67 @@ pub fn lzw_decode_raw_into(
         }
 
         let write_end = out_pos + clen
-        let cur_end = if write_end <= expected_pixels { write_end } else { expected_pixels }
-        let wpos = write_end
-        let cur: u64 = if in_table {
-            code
-        } else {
-            wpos = wpos - 1
-            if wpos < expected_pixels {
+        if write_end <= expected_pixels {
+            // Fast path: guaranteed in bounds, zero per-byte output bounds check
+            let wpos = write_end
+            let cur: u64 = if in_table {
+                code
+            } else {
+                wpos = wpos - 1
                 out_buf[wpos] = first_byte
+                prev_code.to_u64()
             }
-            prev_code.to_u64()
-        }
-
-        loop (c: u64 = cur) {
-            if c >= max_table {
-                fail .InvalidLzwData
-            }
-            let sb = scratch.suffix[c]
-            wpos = wpos - 1
-            if wpos < expected_pixels {
+            loop (c: u64 = cur) {
+                let sb = scratch.suffix[c]
+                wpos = wpos - 1
                 out_buf[wpos] = sb
+                let p = scratch.prefix[c]
+                if p < 0 {
+                    first_byte = sb
+                    break
+                }
+                continue(p.to_u64())
             }
-            let p = scratch.prefix[c]
-            if p < 0 {
-                first_byte = sb
-                break
+            out_pos = write_end
+        } else {
+            let wpos = write_end
+            let cur: u64 = if in_table {
+                code
+            } else {
+                wpos = wpos - 1
+                if wpos < expected_pixels {
+                    out_buf[wpos] = first_byte
+                }
+                prev_code.to_u64()
             }
-            continue(p.to_u64())
+            loop (c: u64 = cur) {
+                if c >= max_table {
+                    fail .InvalidLzwData
+                }
+                let sb = scratch.suffix[c]
+                wpos = wpos - 1
+                if wpos < expected_pixels {
+                    out_buf[wpos] = sb
+                }
+                let p = scratch.prefix[c]
+                if p < 0 {
+                    first_byte = sb
+                    break
+                }
+                continue(p.to_u64())
+            }
+            out_pos = expected_pixels
         }
-        out_pos = cur_end
 
         if next_code < max_table {
             scratch.prefix[next_code] = prev_code.to_i32()
             scratch.suffix[next_code] = first_byte
             scratch.code_len[next_code] = scratch.code_len[prev_code.to_u64()] + 1u16
             next_code = next_code + 1
-            if next_code == (1u64 << code_size) && code_size < 12 {
+            if next_code == next_limit && code_size < 12 {
                 code_size = code_size + 1
+                next_limit = next_limit << 1
+                code_mask = next_limit - 1
             }
         }
         prev_code = code.to_i64()
@@ -215,32 +266,76 @@ pub fn lzw_decode_raw_into(
     out_pos
 }
 
+@cold
+priv fn flush_blk_full(mut blk: Vec<u8>, mut out: std.bytes.Bytes) {
+    blk[0] = 255u8
+    out.push_bytes(blk.view_of()[0..256u64])
+}
+
+/// Writes one LZW code (`code_size` in `3..=12`, `bit_count` in `0..=7`) into the 255-byte
+/// staging buffer `blk[1..256]`, flushing `out` only once every 255 bytes (zero per-byte regrow).
 @overflow(wrap)
 @inline(always)
-priv fn emit_sub_block_bits(
+priv fn emit_blk_code(
     code: u64,
     code_size: u64,
-    flush_all: bool,
     mut bit_buf: u64,
     mut bit_count: u64,
-    mut out: Vec<u8>,
-    mut len_pos: u64,
-    mut chunk_len: u64,
+    mut blk: Vec<u8>,
+    mut blk_len: u64,
+    mut out: std.bytes.Bytes,
 ) {
     bit_buf = bit_buf | (code << bit_count)
     bit_count = bit_count + code_size
-    while (if flush_all { bit_count > 0 } else { bit_count >= 8 }) {
-        out.push((bit_buf & 0xFFu64).to_u8())
-        chunk_len = chunk_len + 1
-        if chunk_len == 255 {
-            out[len_pos] = 255u8
-            len_pos = out.len()
-            out.push(0u8)
-            chunk_len = 0
+    if bit_count >= 8 {
+        blk_len = blk_len + 1u64
+        blk[blk_len] = (bit_buf & 0xFFu64).to_u8()
+        if blk_len == 255u64 {
+            flush_blk_full(mut blk, mut out)
+            blk_len = 0u64
         }
         bit_buf = bit_buf >> 8
-        bit_count = if bit_count >= 8 { bit_count - 8 } else { 0 }
+        bit_count = bit_count - 8
+        if bit_count >= 8 {
+            blk_len = blk_len + 1u64
+            blk[blk_len] = (bit_buf & 0xFFu64).to_u8()
+            if blk_len == 255u64 {
+                flush_blk_full(mut blk, mut out)
+                blk_len = 0u64
+            }
+            bit_buf = bit_buf >> 8
+            bit_count = bit_count - 8
+        }
     }
+}
+
+@overflow(wrap)
+priv fn finish_blk_code(
+    code: u64,
+    code_size: u64,
+    mut bit_buf: u64,
+    mut bit_count: u64,
+    mut blk: Vec<u8>,
+    mut blk_len: u64,
+    mut out: std.bytes.Bytes,
+) {
+    bit_buf = bit_buf | (code << bit_count)
+    bit_count = bit_count + code_size
+    while bit_count > 0 {
+        blk_len = blk_len + 1u64
+        blk[blk_len] = (bit_buf & 0xFFu64).to_u8()
+        if blk_len == 255u64 {
+            flush_blk_full(mut blk, mut out)
+            blk_len = 0u64
+        }
+        bit_buf = bit_buf >> 8
+        bit_count = if bit_count >= 8 { bit_count - 8 } else { 0u64 }
+    }
+    if blk_len > 0u64 {
+        blk[0] = blk_len.to_u8()
+        out.push_bytes(blk.view_of()[0..(blk_len + 1u64)])
+    }
+    out.push_byte(0u8)
 }
 
 /// Decodes GIF LZW compressed image data (LSB-first bit stream) reusing scratch buffers.
@@ -303,8 +398,8 @@ pub fn lzw_encode_reuse(
 }
 
 /// Encodes pixel indices directly into contiguous GIF wire sub-blocks
-/// (`[len][up to 255 bytes]... 0x00`) reusing `scratch` with zero intermediate
-/// `Vec<u8>` or chunk-buffer allocations (patches each sub-block length byte in place).
+/// (`[len][up to 255 bytes]... 0x00`) reusing `scratch` with a 255-byte staging buffer
+/// and a single-word `u32` open-addressing table (`64 KB`, one cache line per probe).
 @overflow(wrap)
 pub fn lzw_encode_sub_blocks_reuse(
     min_code_size: u8,
@@ -314,73 +409,265 @@ pub fn lzw_encode_sub_blocks_reuse(
     if min_code_size < 2 || min_code_size > 8 {
         fail .InvalidLzwCodeSize { size: min_code_size }
     }
+    if scratch.table.len() < 16384u64 || scratch.used.len() < 4096u64 || scratch.blk.len() < 256u64 {
+        fail .InvalidLzwData
+    }
     let clear_code: u64 = 1u64 << min_code_size.to_u64()
     let end_code: u64 = clear_code + 1
     let max_table: u64 = 4096
     let hash_mask: u64 = 16383u64
 
-    let gen_tag: u32 = next_encode_gen(mut scratch)
+    clear_encode_table(mut scratch)
     let plen = pixels.len()
     let est = if plen > 1024 { (plen / 2) + 64 } else if plen > 16 { plen + 16 } else { 24 }
-    let out: Vec<u8> = Vec.with_capacity<u8>(est)
-    let len_pos: u64 = 0u64
-    let chunk_len: u64 = 0u64
-    out.push(0u8)
+    let out = std.bytes.Bytes.with_capacity(est)
+    let blk_len: u64 = 0u64
 
     let bit_buf: u64 = 0
     let bit_count: u64 = 0
     let code_size: u64 = min_code_size.to_u64() + 1
     let next_code: u64 = end_code + 1
+    let next_limit: u64 = 1u64 << code_size
+    let used_len: u64 = 0u64
 
-    emit_sub_block_bits(clear_code, code_size, false, mut bit_buf, mut bit_count, mut out, mut len_pos, mut chunk_len)
+    emit_blk_code(clear_code, code_size, mut bit_buf, mut bit_count, mut scratch.blk, mut blk_len, mut out)
 
     if plen > 0 {
         let ent: u64 = pixels[0].to_u64()
         for i in 1..plen {
             let k: u64 = pixels[i].to_u64()
-            let key: u32 = gen_tag | ((ent << 8) | k).to_u32()
-            let slot: u64 = ((ent * 257u64) ^ (k * 40503u64)) & hash_mask
+            let key: u32 = ((ent << 20) | (k << 12)).to_u32()
+            let slot: u64 = ((ent << 5) ^ (ent >> 1) ^ (k * 40503u64)) & hash_mask
 
-            let (found, empty_slot): (i64, u64) = loop (s: u64 = slot) {
-                let existing = scratch.keys[s]
-                if existing == key {
-                    break (scratch.vals[s].to_i64(), s)
+            let (found, empty_slot): (u32, u64) = loop (s: u64 = slot) {
+                let existing = scratch.table[s]
+                if existing == 0u32 {
+                    break (0u32, s)
                 }
-                if (existing & 0xFFF00000u32) != gen_tag {
-                    break (-1i64, s)
+                if (existing & 0xFFFFF000u32) == key {
+                    break (existing & 0x0FFFu32, s)
                 }
                 continue((s + 1u64) & hash_mask)
             }
 
-            if found >= 0 {
+            if found != 0u32 {
                 ent = found.to_u64()
             } else {
-                emit_sub_block_bits(ent, code_size, false, mut bit_buf, mut bit_count, mut out, mut len_pos, mut chunk_len)
+                emit_blk_code(ent, code_size, mut bit_buf, mut bit_count, mut scratch.blk, mut blk_len, mut out)
                 if next_code < max_table {
-                    scratch.keys[empty_slot] = key
-                    scratch.vals[empty_slot] = next_code.to_u16()
+                    scratch.table[empty_slot] = key | next_code.to_u32()
+                    scratch.used[used_len] = empty_slot.to_u16()
+                    used_len = used_len + 1u64
                     next_code = next_code + 1
-                    if next_code > (1u64 << code_size) && code_size < 12 {
+                    if next_code > next_limit && code_size < 12 {
                         code_size = code_size + 1
+                        next_limit = next_limit << 1
                     }
                 } else {
-                    emit_sub_block_bits(clear_code, code_size, false, mut bit_buf, mut bit_count, mut out, mut len_pos, mut chunk_len)
-                    gen_tag = next_encode_gen(mut scratch)
+                    emit_blk_code(clear_code, code_size, mut bit_buf, mut bit_count, mut scratch.blk, mut blk_len, mut out)
+                    scratch.used_len = used_len
+                    clear_encode_table(mut scratch)
+                    used_len = 0u64
                     code_size = min_code_size.to_u64() + 1
                     next_code = end_code + 1
+                    next_limit = 1u64 << code_size
                 }
                 ent = k
             }
         }
-        emit_sub_block_bits(ent, code_size, false, mut bit_buf, mut bit_count, mut out, mut len_pos, mut chunk_len)
+        emit_blk_code(ent, code_size, mut bit_buf, mut bit_count, mut scratch.blk, mut blk_len, mut out)
     }
 
-    emit_sub_block_bits(end_code, code_size, true, mut bit_buf, mut bit_count, mut out, mut len_pos, mut chunk_len)
-    if chunk_len > 0 {
-        out[len_pos] = chunk_len.to_u8()
-        out.push(0u8)
+    scratch.used_len = used_len
+    finish_blk_code(end_code, code_size, mut bit_buf, mut bit_count, mut scratch.blk, mut blk_len, mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Fused remap + LZW encode directly into contiguous GIF wire sub-blocks.
+/// Reads each source pixel once through the 256-entry `remap` LUT with zero intermediate pixel buffer.
+@overflow(wrap)
+pub fn lzw_encode_remapped_sub_blocks_reuse(
+    min_code_size: u8,
+    pixels: [u8],
+    remap: [u8],
+    mut scratch: LzwEncodeScratch,
+) -> Vec<u8> fails { GifError } {
+    if min_code_size < 2 || min_code_size > 8 {
+        fail .InvalidLzwCodeSize { size: min_code_size }
     }
-    out
+    if scratch.table.len() < 16384u64 || scratch.used.len() < 4096u64 || scratch.blk.len() < 256u64 || remap.len() < 256u64 {
+        fail .InvalidLzwData
+    }
+    let clear_code: u64 = 1u64 << min_code_size.to_u64()
+    let end_code: u64 = clear_code + 1
+    let max_table: u64 = 4096
+    let hash_mask: u64 = 16383u64
+
+    clear_encode_table(mut scratch)
+    let plen = pixels.len()
+    let est = if plen > 1024 { (plen / 2) + 64 } else if plen > 16 { plen + 16 } else { 24 }
+    let out = std.bytes.Bytes.with_capacity(est)
+    let blk_len: u64 = 0u64
+
+    let bit_buf: u64 = 0
+    let bit_count: u64 = 0
+    let code_size: u64 = min_code_size.to_u64() + 1
+    let next_code: u64 = end_code + 1
+    let next_limit: u64 = 1u64 << code_size
+    let used_len: u64 = 0u64
+
+    emit_blk_code(clear_code, code_size, mut bit_buf, mut bit_count, mut scratch.blk, mut blk_len, mut out)
+
+    if plen > 0 {
+        let ent: u64 = remap[pixels[0].to_u64()].to_u64()
+        for i in 1..plen {
+            let k: u64 = remap[pixels[i].to_u64()].to_u64()
+            let key: u32 = ((ent << 20) | (k << 12)).to_u32()
+            let slot: u64 = ((ent << 5) ^ (ent >> 1) ^ (k * 40503u64)) & hash_mask
+
+            let (found, empty_slot): (u32, u64) = loop (s: u64 = slot) {
+                let existing = scratch.table[s]
+                if existing == 0u32 {
+                    break (0u32, s)
+                }
+                if (existing & 0xFFFFF000u32) == key {
+                    break (existing & 0x0FFFu32, s)
+                }
+                continue((s + 1u64) & hash_mask)
+            }
+
+            if found != 0u32 {
+                ent = found.to_u64()
+            } else {
+                emit_blk_code(ent, code_size, mut bit_buf, mut bit_count, mut scratch.blk, mut blk_len, mut out)
+                if next_code < max_table {
+                    scratch.table[empty_slot] = key | next_code.to_u32()
+                    scratch.used[used_len] = empty_slot.to_u16()
+                    used_len = used_len + 1u64
+                    next_code = next_code + 1
+                    if next_code > next_limit && code_size < 12 {
+                        code_size = code_size + 1
+                        next_limit = next_limit << 1
+                    }
+                } else {
+                    emit_blk_code(clear_code, code_size, mut bit_buf, mut bit_count, mut scratch.blk, mut blk_len, mut out)
+                    scratch.used_len = used_len
+                    clear_encode_table(mut scratch)
+                    used_len = 0u64
+                    code_size = min_code_size.to_u64() + 1
+                    next_code = end_code + 1
+                    next_limit = 1u64 << code_size
+                }
+                ent = k
+            }
+        }
+        emit_blk_code(ent, code_size, mut bit_buf, mut bit_count, mut scratch.blk, mut blk_len, mut out)
+    }
+
+    scratch.used_len = used_len
+    finish_blk_code(end_code, code_size, mut bit_buf, mut bit_count, mut scratch.blk, mut blk_len, mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Fused remap + transparency check + LZW encode directly into contiguous GIF wire sub-blocks.
+/// Returns `(raw_sub_blocks, saw_transparent)`.
+@overflow(wrap)
+pub fn lzw_encode_remapped_trans_sub_blocks_reuse(
+    min_code_size: u8,
+    pixels: [u8],
+    remap: [u8],
+    trans_in: u8,
+    trans_out: u8,
+    mut scratch: LzwEncodeScratch,
+) -> (Vec<u8>, bool) fails { GifError } {
+    if min_code_size < 2 || min_code_size > 8 {
+        fail .InvalidLzwCodeSize { size: min_code_size }
+    }
+    if scratch.table.len() < 16384u64 || scratch.used.len() < 4096u64 || scratch.blk.len() < 256u64 || remap.len() < 256u64 {
+        fail .InvalidLzwData
+    }
+    let clear_code: u64 = 1u64 << min_code_size.to_u64()
+    let end_code: u64 = clear_code + 1
+    let max_table: u64 = 4096
+    let hash_mask: u64 = 16383u64
+
+    clear_encode_table(mut scratch)
+    let plen = pixels.len()
+    let est = if plen > 1024 { (plen / 2) + 64 } else if plen > 16 { plen + 16 } else { 24 }
+    let out = std.bytes.Bytes.with_capacity(est)
+    let blk_len: u64 = 0u64
+
+    let bit_buf: u64 = 0
+    let bit_count: u64 = 0
+    let code_size: u64 = min_code_size.to_u64() + 1
+    let next_code: u64 = end_code + 1
+    let next_limit: u64 = 1u64 << code_size
+    let used_len: u64 = 0u64
+    let saw_trans = false
+
+    emit_blk_code(clear_code, code_size, mut bit_buf, mut bit_count, mut scratch.blk, mut blk_len, mut out)
+
+    if plen > 0 {
+        let p0 = pixels[0]
+        let ent: u64 = if p0 == trans_in {
+            saw_trans = true
+            trans_out.to_u64()
+        } else {
+            remap[p0.to_u64()].to_u64()
+        }
+        for i in 1..plen {
+            let pb = pixels[i]
+            let k: u64 = if pb == trans_in {
+                saw_trans = true
+                trans_out.to_u64()
+            } else {
+                remap[pb.to_u64()].to_u64()
+            }
+            let key: u32 = ((ent << 20) | (k << 12)).to_u32()
+            let slot: u64 = ((ent << 5) ^ (ent >> 1) ^ (k * 40503u64)) & hash_mask
+
+            let (found, empty_slot): (u32, u64) = loop (s: u64 = slot) {
+                let existing = scratch.table[s]
+                if existing == 0u32 {
+                    break (0u32, s)
+                }
+                if (existing & 0xFFFFF000u32) == key {
+                    break (existing & 0x0FFFu32, s)
+                }
+                continue((s + 1u64) & hash_mask)
+            }
+
+            if found != 0u32 {
+                ent = found.to_u64()
+            } else {
+                emit_blk_code(ent, code_size, mut bit_buf, mut bit_count, mut scratch.blk, mut blk_len, mut out)
+                if next_code < max_table {
+                    scratch.table[empty_slot] = key | next_code.to_u32()
+                    scratch.used[used_len] = empty_slot.to_u16()
+                    used_len = used_len + 1u64
+                    next_code = next_code + 1
+                    if next_code > next_limit && code_size < 12 {
+                        code_size = code_size + 1
+                        next_limit = next_limit << 1
+                    }
+                } else {
+                    emit_blk_code(clear_code, code_size, mut bit_buf, mut bit_count, mut scratch.blk, mut blk_len, mut out)
+                    scratch.used_len = used_len
+                    clear_encode_table(mut scratch)
+                    used_len = 0u64
+                    code_size = min_code_size.to_u64() + 1
+                    next_code = end_code + 1
+                    next_limit = 1u64 << code_size
+                }
+                ent = k
+            }
+        }
+        emit_blk_code(ent, code_size, mut bit_buf, mut bit_count, mut scratch.blk, mut blk_len, mut out)
+    }
+
+    scratch.used_len = used_len
+    finish_blk_code(end_code, code_size, mut bit_buf, mut bit_count, mut scratch.blk, mut blk_len, mut out)
+    (std.bytes.Bytes.into_vec(move out), saw_trans)
 }
 
 /// Encodes pixel indices into GIF LZW compressed bytes (LSB-first bit stream).

@@ -864,22 +864,39 @@ priv fn reduce_gif_colors_indexed(gif: GifFile, target_colors: u64, dither: bool
                 .None => gct_remap.view_of(),
             }
             let ct_len = remap_slice.len()
+            if ct_len == 256u64 {
+                if gce.transparent_index is .Some(ti_in) {
+                    let (raw_sub, saw_t) = lzw_encode_remapped_trans_sub_blocks_reuse(min_cs, idx, remap_slice, ti_in, ti_out_u8, mut enc_scratch)?
+                    let ti_opt: Option<u8> = if saw_t { trans_idx } else { .None }
+                    out_frames.push(make_frame(
+                        frame.left, frame.top, frame.width, frame.height, false, false,
+                        .None,
+                        make_gce_opt(gce.delay_cs, gce.disposal, gce.user_input, ti_opt),
+                        frame.leading_extensions.view_of(),
+                        min_cs, move raw_sub,
+                    ))
+                    continue
+                }
+                let raw_sub = lzw_encode_remapped_sub_blocks_reuse(min_cs, idx, remap_slice, mut enc_scratch)?
+                out_frames.push(make_frame(
+                    frame.left, frame.top, frame.width, frame.height, false, false,
+                    .None,
+                    make_gce_opt(gce.delay_cs, gce.disposal, gce.user_input, .None),
+                    frame.leading_extensions.view_of(),
+                    min_cs, move raw_sub,
+                ))
+                continue
+            }
             if use_cache && !dither {
                 let cbuf = cached_frames[fi]
-                if gce.transparent_index.is_none() && ct_len == 256u64 {
-                    for p in 0..total {
-                        cbuf[p] = remap_slice[cbuf[p].to_u64()]
-                    }
-                } else {
-                    for p in 0..total {
-                        let b = cbuf[p]
-                        if b.to_u16() == ti_u16 {
-                            f_has_trans = true
-                            cbuf[p] = ti_out_u8
-                        } else {
-                            let bu = b.to_u64()
-                            cbuf[p] = if bu < ct_len { remap_slice[bu] } else { 0u8 }
-                        }
+                for p in 0..total {
+                    let b = cbuf[p]
+                    if b.to_u16() == ti_u16 {
+                        f_has_trans = true
+                        cbuf[p] = ti_out_u8
+                    } else {
+                        let bu = b.to_u64()
+                        cbuf[p] = if bu < ct_len { remap_slice[bu] } else { 0u8 }
                     }
                 }
                 let ti_opt: Option<u8> = if f_has_trans { trans_idx } else { .None }
