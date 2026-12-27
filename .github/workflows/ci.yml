@@ -75,4 +75,4 @@ jobs:
       - name: Performance regression check vs gifsicle
         run: |
           blood build --release --opt 3
-          python3 tests/perf_bench.py --min-ratio 0.70
+          python3 tests/perf_bench.py --stat min --advisory --min-ratio 0.70

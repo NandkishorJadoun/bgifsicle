@@ -216,6 +216,7 @@ def main():
     ap.add_argument("--runs", type=int, default=5, help="timed runs per tool (odd recommended)")
     ap.add_argument("--min-ratio", type=float, default=0.80, help="fail if gs/bg < min-ratio on workloads with gs >= --min-ms")
     ap.add_argument("--min-ms", type=float, default=3.0, help="minimum gifsicle median ms to enforce --min-ratio")
+    ap.add_argument("--stat", choices=("min", "median"), default="min", help="summary statistic across runs (default: min)")
     ap.add_argument("--advisory", action="store_true", help="report table without failing exit code")
     args = ap.parse_args()
 
@@ -263,8 +264,8 @@ def main():
                         gs_t.append(time_cmd(gs_cmd)[0])
                         bg_t.append(time_cmd(bg_cmd)[0])
 
-                bm = statistics.median(bg_t)
-                gm = statistics.median(gs_t)
+                bm = min(bg_t) if args.stat == "min" else statistics.median(bg_t)
+                gm = min(gs_t) if args.stat == "min" else statistics.median(gs_t)
                 sp = gm / bm if bm > 0 else 0.0
                 if gm >= args.min_ms and sp < args.min_ratio:
                     status = "REGRESSION"

@@ -375,7 +375,7 @@ pub fn map_and_dither_reuse(
                 out[i] = ti_u8
             } else {
                 let exact = lut.lookup(px)
-                out[i] = if exact >= 0 {
+                out[i] = if exact >= 0 && !(trans_idx.is_some() && exact.to_u8() == ti_u8) {
                     exact.to_u8()
                 } else {
                     nearest_rgb_cached(cols, px, rgb_r(px).to_u8(), rgb_g(px).to_u8(), rgb_b(px).to_u8(), trans_idx, mut cache).to_u8()
@@ -412,7 +412,7 @@ pub fn map_and_dither_reuse(
             let tb = clamp_i32(rgb_b(px) + (cur_eb[x] / 16i32), 0i32, 255i32)
             let packed = 0xFF000000u32 | (tr.to_u32() << 16) | (tg.to_u32() << 8) | tb.to_u32()
             let exact = lut.lookup(packed)
-            let idx_u64 = if exact >= 0 {
+            let idx_u64 = if exact >= 0 && !(trans_idx.is_some() && exact.to_u8() == ti_u8) {
                 exact.to_u64()
             } else {
                 nearest_rgb_cached(cols, packed, tr.to_u8(), tg.to_u8(), tb.to_u8(), trans_idx, mut cache)
