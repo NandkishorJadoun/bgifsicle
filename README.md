@@ -171,11 +171,12 @@ Paired (interleaved) benchmarks (`BLOOD_CPU=native blood build --release --opt 3
 | Binary | Size |
 | --- | ---: |
 | `/usr/bin/gifsicle` 1.96 | 215,648 B |
-| `bgifsicle` (`blood build --release --opt z`) | 276,808 B (1.28×) |
-| `bgifsicle` (`blood build --release --opt s`) | 293,192 B (1.36×) |
-| `bgifsicle` (`blood build --release` / `--opt 3`) | 465,224 B (2.16×) |
+| `bgifsicle` (`blood build --release --opt z`) | 293,192 B (1.36×) |
+| `bgifsicle` (`blood build --release --opt s`) | 313,672 B (1.45×) |
+| `bgifsicle` (`BLOOD_CPU=native blood build --release --opt 3`) | 411,976 B (1.91×) |
+| `bgifsicle` (`blood build --release` / `--opt 3`) | 489,800 B (2.27×) |
 
-`--opt z` includes ~50.8 KB of `.blood_blame` diagnostic metadata and Blood's ~76 KB empty-binary runtime floor (`--opt z`). Unifying the GIF optimizer pipelines trades some `--opt z` speed on `-U`/`-O1`–`-O3` (measured on a synthetic 320×240 20-frame 256-color fixture: `-U` 1.0→26 ms, `-O1` 8.4→16 ms, `-O2` 9.5→20 ms, `-O3` 10.1→24 ms) while keeping zero functional or output-GIF size regressions.
+`--opt z` includes ~51.9 KB of `.blood_blame` diagnostic metadata and Blood's ~76 KB empty-binary runtime floor (`--opt z`). Keeping the zero-clone indexed single-GCT optimizer path alongside the unified RGBA optimizer restores full `-O1`/`-O2`/`-O3` speed (12/12 wins vs `gifsicle 1.96` on real GIFs under both `--opt z` and `BLOOD_CPU=native --opt 3`) while staying under the 288 KiB (`294,912 B`) CI budget with zero functional or output-GIF size regressions.
 
 ## Repository layout
 

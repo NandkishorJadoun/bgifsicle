@@ -171,6 +171,50 @@ priv fn clear_rect(mut canvas: Vec<u32>, screen_w: u64, screen_h: u64, left: u64
     }
 }
 
+priv fn trans_sentinel(ti: Option<u8>) -> u16 {
+    match ti {
+        .Some(t) => t.to_u16(),
+        .None => 0xFFFFu16,
+    }
+}
+
+@overflow(wrap)
+priv fn patch_positions(mut buf: Vec<u8>, positions: [u32], ti: u8) {
+    for p in positions {
+        buf[p.to_u64()] = ti
+    }
+}
+
+priv fn merge_used_flags(mut global_used: Vec<bool>, frame_used: [bool], ti_opt: Option<u8>) {
+    let n = global_used.len()
+    let m = if frame_used.len() < n { frame_used.len() } else { n }
+    for k in 0..m {
+        if frame_used[k] { global_used[k] = true }
+    }
+    if ti_opt is .Some(ti) {
+        let tu = ti.to_u64()
+        if tu < n { global_used[tu] = true }
+    }
+}
+
+priv fn build_result_gif(gif: GifFile, move gct: Option<ColorTable>, move frames: Vec<Frame>) -> GifFile {
+    GifFile {
+        version: gif.version,
+        screen: ScreenDescriptor {
+            width: gif.screen.width,
+            height: gif.screen.height,
+            color_resolution: gif.screen.color_resolution,
+            sorted: gif.screen.sorted,
+            bg_color_index: gif.screen.bg_color_index,
+            pixel_aspect_ratio: gif.screen.pixel_aspect_ratio,
+            global_color_table: gct,
+        },
+        loop_count: gif.loop_count,
+        frames,
+        trailing_extensions: clone_extensions(gif.trailing_extensions.view_of()),
+    }
+}
+
 @overflow(wrap)
 priv fn composite_frame(
     mut canvas: Vec<u32>,
@@ -188,6 +232,7 @@ priv fn composite_frame(
     let top = frame.top.to_u64()
     let y1 = if top + fh < screen_h { top + fh } else { screen_h }
     let x1 = if left + fw < screen_w { left + fw } else { screen_w }
+    let trans_u16 = trans_sentinel(trans_idx)
     let y = top
     while y < y1 {
         let src_row = (y - top) * fw
@@ -195,8 +240,7 @@ priv fn composite_frame(
         let x = left
         while x < x1 {
             let idx = indices[src_row + (x - left)]
-            let is_trans = match trans_idx { .Some(ti) => idx == ti, .None => false }
-            if !is_trans {
+            if idx.to_u16() != trans_u16 {
                 let px: u32 = if indexed {
                     INDEXED_TAG | idx.to_u32()
                 } else {
@@ -979,22 +1023,19 @@ priv fn compact_global_gct_if_smaller(mut gif: GifFile, pre_used: [bool], full_c
     gif.frames = remapped_frames
 }
 
-/// Expands every frame to full logical screen `(0, 0, W, H)`, deinterlaced,
-/// with explicit pixels and disposal `0` (`none`) when opaque or `2` (`background`)
-/// when containing transparent pixels.
 @overflow(wrap)
-pub fn unoptimize_gif(gif: GifFile) -> GifFile fails { GifError } {
+priv fn unoptimize_gif_inner(gif: GifFile, indexed: bool) -> GifFile fails { GifError } {
     let sw = gif.screen.width.to_u64()
     let sh = gif.screen.height.to_u64()
     let canvas_len = sw * sh
     let out_gct = clone_color_table_opt(gif.screen.global_color_table)
-    let indexed = can_use_indexed(gif)
     let gct_len: u64 = match gif.screen.global_color_table { .Some(g) => g.len(), .None => 0u64 }
     let gct_min_cs: u8 = if indexed { min_code_size_for_colors(gct_len) } else { 2u8 }
 
     let prev_canvas: Vec<u32> = Vec.filled<u32>(canvas_len, TRANSPARENT_PX)
     let saved_canvas: Vec<u32> = Vec.filled<u32>(canvas_len, TRANSPARENT_PX)
-    let prev_out_canvas: Vec<u32> = Vec.filled<u32>(canvas_len, TRANSPARENT_PX)
+    let prev_out_canvas: Vec<u32> = Vec.filled<u32>(if indexed { 0u64 } else { canvas_len }, TRANSPARENT_PX)
+    let prev_out_same = true
     let dec_out: Vec<u8> = Vec.filled<u8>(canvas_len, 0u8)
     let idx_buf: Vec<u8> = Vec.with_capacity<u8>(if indexed { canvas_len } else { 0u64 })
     let used_buf: Vec<bool> = Vec.filled<bool>(if indexed { gct_len } else { 0u64 }, false)
@@ -1026,8 +1067,8 @@ pub fn unoptimize_gif(gif: GifFile) -> GifFile fails { GifError } {
             let p_idx: [u8] = if pf.interlaced { pit.view_of() } else { dec_out.view_of()[0..canvas_len] }
             for ci in 0..canvas_len {
                 prev_canvas[ci] = INDEXED_TAG | p_idx[ci].to_u32()
-                prev_out_canvas[ci] = prev_canvas[ci]
             }
+            prev_out_same = true
             prev_valid = true
         }
 
@@ -1042,99 +1083,50 @@ pub fn unoptimize_gif(gif: GifFile) -> GifFile fails { GifError } {
         let cur_canvas = clone_u32_vec(prev_canvas.view_of())
         composite_frame(mut cur_canvas, sw, sh, frame, indices, ct, gce.transparent_index, indexed)
 
-        let out_frame: Frame = if indexed {
-            match pack_indexed_u32_to_u8(cur_canvas.view_of(), gct_len, gce.transparent_index, mut idx_buf, mut used_buf) {
-                .Some(ti_opt) => {
-                    let out_disp: u8 = if ti_opt.is_some() { 2u8 } else { 0u8 }
-                    if !out_frames.is_empty() && needs_clear_for_transparent(prev_out_canvas.view_of(), cur_canvas.view_of()) {
-                        set_frame_disposal(mut out_frames[out_frames.len() - 1], 2u8)
-                    }
-                    let raw_sub = lzw_encode_sub_blocks_reuse(gct_min_cs, idx_buf.view_of(), mut enc_scratch)?
-                    make_frame(
-                        0u16, 0u16, gif.screen.width, gif.screen.height, false, false,
-                        .None, make_gce_opt(gce.delay_cs, out_disp, gce.user_input, ti_opt),
-                        frame.leading_extensions.view_of(), gct_min_cs, move raw_sub,
-                    )
-                },
-                .None => return unoptimize_gif_rgba(gif)?,
+        let (out_frame, has_trans): (Frame, bool) = if indexed {
+            let .Some(ti_opt) = pack_indexed_u32_to_u8(cur_canvas.view_of(), gct_len, gce.transparent_index, mut idx_buf, mut used_buf) else {
+                return unoptimize_gif_inner(gif, false)?
             }
+            let ht = ti_opt.is_some()
+            let raw_sub = lzw_encode_sub_blocks_reuse(gct_min_cs, idx_buf.view_of(), mut enc_scratch)?
+            (make_frame(
+                0u16, 0u16, gif.screen.width, gif.screen.height, false, false,
+                .None, make_gce_opt(gce.delay_cs, if ht { 2u8 } else { 0u8 }, gce.user_input, ti_opt),
+                frame.leading_extensions.view_of(), gct_min_cs, move raw_sub,
+            ), ht)
         } else {
-            let out_disp: u8 = if has_transparent_pixel(cur_canvas.view_of()) { 2u8 } else { 0u8 }
-            if !out_frames.is_empty() && needs_clear_for_transparent(prev_out_canvas.view_of(), cur_canvas.view_of()) {
+            let ht = has_transparent_pixel(cur_canvas.view_of())
+            (encode_sub_rect_candidate(
+                cur_canvas.view_of(), 0u16, 0u16, gif.screen.width, gif.screen.height,
+                ct, out_gct, gce.transparent_index, gce.delay_cs, if ht { 2u8 } else { 0u8 }, gce.user_input,
+                frame.leading_extensions.view_of(), 0u8, mut enc_scratch,
+            )?, ht)
+        }
+        if has_trans && !out_frames.is_empty() {
+            let p_out = if prev_out_same { prev_canvas.view_of() } else { prev_out_canvas.view_of() }
+            if needs_clear_for_transparent(p_out, cur_canvas.view_of()) {
                 set_frame_disposal(mut out_frames[out_frames.len() - 1], 2u8)
             }
-            encode_sub_rect_candidate(
-                cur_canvas.view_of(), 0u16, 0u16, gif.screen.width, gif.screen.height,
-                ct, out_gct, gce.transparent_index, gce.delay_cs, out_disp, gce.user_input,
-                frame.leading_extensions.view_of(), 0u8, mut enc_scratch,
-            )?
         }
         out_frames.push(out_frame)
-        prev_out_canvas = clone_u32_vec(cur_canvas.view_of())
-        prev_canvas = advance_orig_canvas(cur_canvas.view_of(), saved_canvas.view_of(), sw, sh, frame, gce.disposal)
+        if gce.disposal <= 1u8 {
+            prev_canvas = cur_canvas
+            prev_out_same = true
+        } else {
+            prev_canvas = advance_orig_canvas(cur_canvas.view_of(), saved_canvas.view_of(), sw, sh, frame, gce.disposal)
+            prev_out_canvas = cur_canvas
+            prev_out_same = false
+        }
     }
 
-    GifFile {
-        version: gif.version,
-        screen: ScreenDescriptor {
-            width: gif.screen.width,
-            height: gif.screen.height,
-            color_resolution: gif.screen.color_resolution,
-            sorted: gif.screen.sorted,
-            bg_color_index: gif.screen.bg_color_index,
-            pixel_aspect_ratio: gif.screen.pixel_aspect_ratio,
-            global_color_table: out_gct,
-        },
-        loop_count: gif.loop_count,
-        frames: out_frames,
-        trailing_extensions: clone_extensions(gif.trailing_extensions.view_of()),
-    }
+    build_result_gif(gif, move out_gct, move out_frames)
 }
 
-priv fn unoptimize_gif_rgba(gif: GifFile) -> GifFile fails { GifError } {
-    let sw = gif.screen.width.to_u64()
-    let sh = gif.screen.height.to_u64()
-    let canvas_len = sw * sh
-    let out_gct = clone_color_table_opt(gif.screen.global_color_table)
-    let prev_canvas: Vec<u32> = Vec.filled<u32>(canvas_len, TRANSPARENT_PX)
-    let saved_canvas: Vec<u32> = Vec.filled<u32>(canvas_len, TRANSPARENT_PX)
-    let prev_out_canvas: Vec<u32> = Vec.filled<u32>(canvas_len, TRANSPARENT_PX)
-    let dec_out: Vec<u8> = Vec.filled<u8>(canvas_len, 0u8)
-    let dec_scratch = LzwDecodeScratch.new()
-    let enc_scratch = LzwEncodeScratch.new()
-    let out_frames: Vec<Frame> = Vec.with_capacity<Frame>(gif.frames.len())
-    for frame in gif.frames {
-        let gce = gce_or_default(frame.gce, 0u8)
-        let ct = active_color_table(frame, gif.screen.global_color_table)
-        let total_px = frame.width.to_u64() * frame.height.to_u64()
-        let inter = decode_frame_into(frame, mut dec_scratch, mut dec_out)?
-        let indices: [u8] = if frame.interlaced { inter.view_of() } else { dec_out.view_of()[0..total_px] }
-        if gce.disposal == 3 { saved_canvas = clone_u32_vec(prev_canvas.view_of()) }
-        let cur_canvas = clone_u32_vec(prev_canvas.view_of())
-        composite_frame(mut cur_canvas, sw, sh, frame, indices, ct, gce.transparent_index, false)
-        let out_disp: u8 = if has_transparent_pixel(cur_canvas.view_of()) { 2u8 } else { 0u8 }
-        if !out_frames.is_empty() && needs_clear_for_transparent(prev_out_canvas.view_of(), cur_canvas.view_of()) {
-            set_frame_disposal(mut out_frames[out_frames.len() - 1], 2u8)
-        }
-        out_frames.push(encode_sub_rect_candidate(
-            cur_canvas.view_of(), 0u16, 0u16, gif.screen.width, gif.screen.height,
-            ct, out_gct, gce.transparent_index, gce.delay_cs, out_disp, gce.user_input,
-            frame.leading_extensions.view_of(), 0u8, mut enc_scratch,
-        )?)
-        prev_out_canvas = clone_u32_vec(cur_canvas.view_of())
-        prev_canvas = advance_orig_canvas(cur_canvas.view_of(), saved_canvas.view_of(), sw, sh, frame, gce.disposal)
-    }
-    GifFile {
-        version: gif.version,
-        screen: ScreenDescriptor {
-            width: gif.screen.width, height: gif.screen.height,
-            color_resolution: gif.screen.color_resolution, sorted: gif.screen.sorted,
-            bg_color_index: gif.screen.bg_color_index, pixel_aspect_ratio: gif.screen.pixel_aspect_ratio,
-            global_color_table: out_gct,
-        },
-        loop_count: gif.loop_count, frames: out_frames,
-        trailing_extensions: clone_extensions(gif.trailing_extensions.view_of()),
-    }
+/// Expands every frame to full logical screen `(0, 0, W, H)`, deinterlaced,
+/// with explicit pixels and disposal `0` (`none`) when opaque or `2` (`background`)
+/// when containing transparent pixels.
+pub fn unoptimize_gif(gif: GifFile) -> GifFile fails { GifError } {
+    unoptimize_gif_inner(gif, can_use_indexed(gif))?
 }
 
 priv fn clone_gif_file(gif: GifFile) -> GifFile {
@@ -1142,21 +1134,7 @@ priv fn clone_gif_file(gif: GifFile) -> GifFile {
     for f in gif.frames {
         frames.push(clone_frame(f))
     }
-    GifFile {
-        version: gif.version,
-        screen: ScreenDescriptor {
-            width: gif.screen.width,
-            height: gif.screen.height,
-            color_resolution: gif.screen.color_resolution,
-            sorted: gif.screen.sorted,
-            bg_color_index: gif.screen.bg_color_index,
-            pixel_aspect_ratio: gif.screen.pixel_aspect_ratio,
-            global_color_table: clone_color_table_opt(gif.screen.global_color_table),
-        },
-        loop_count: gif.loop_count,
-        frames,
-        trailing_extensions: clone_extensions(gif.trailing_extensions.view_of()),
-    }
+    build_result_gif(gif, move clone_color_table_opt(gif.screen.global_color_table), move frames)
 }
 
 priv fn pick_smaller_frame(move cur_best: Frame, move cand: Frame) -> Frame {
@@ -1187,6 +1165,7 @@ priv fn try_self_masked_lct(
     let mask_pos: Vec<u32> = Vec.with_capacity<u32>(fw * fh)
     let any_masked = false
     let pos_s: u32 = 0u32
+    let trans_u16 = trans_sentinel(trans_idx)
     for dy in 0..fh {
         let y = ft + dy
         let srow = dy * fw
@@ -1194,8 +1173,7 @@ priv fn try_self_masked_lct(
         for dx in 0..fw {
             let x = fl + dx
             let sidx = indices[srow + dx]
-            let is_t = match trans_idx { .Some(ti) => sidx == ti, .None => false }
-            let unchanged = is_t || x >= sw || y >= sh || (sidx.to_u64() < fclen && pack_rgb(fcols[sidx.to_u64()]) == base_canvas[drow + x])
+            let unchanged = sidx.to_u16() == trans_u16 || x >= sw || y >= sh || (sidx.to_u64() < fclen && pack_rgb(fcols[sidx.to_u64()]) == base_canvas[drow + x])
             if unchanged {
                 self_buf.push(0u8)
                 mask_pos.push(pos_s)
@@ -1212,9 +1190,7 @@ priv fn try_self_masked_lct(
         return .None
     }
     let .Some(mti) = find_free_slot(used_self.view_of(), trans_idx) else { return .None }
-    for mp in mask_pos {
-        self_buf[mp.to_u64()] = mti
-    }
+    patch_positions(mut self_buf, mask_pos.view_of(), mti)
     let min_cs = min_code_size_for_colors(fclen)
     let m_sub = lzw_encode_sub_blocks_reuse(min_cs, self_buf.view_of(), mut enc_scratch)?
     .Some(make_frame(
@@ -1327,7 +1303,7 @@ priv fn merge_delay_into_last(mut out_frames: Vec<Frame>, delay_cs: u16) {
 /// Diffs strictly inside each frame's `(left, top, width, height)` rect, mutates `canvas` in place,
 /// and encodes indices directly without RGB hashing or `PaletteLut`.
 @overflow(wrap)
-priv fn optimize_indexed_nodisp(gif: GifFile, level: u8, keep_empty: bool) -> Option<GifFile> fails { GifError } {
+priv fn optimize_indexed_nodisp(gif: GifFile, level: u8, keep_empty: bool) -> Option<(Vec<Frame>, Vec<bool>)> fails { GifError } {
     let gct = match gif.screen.global_color_table {
         .Some(ct) => ct,
         .None => return .None,
@@ -1339,9 +1315,10 @@ priv fn optimize_indexed_nodisp(gif: GifFile, level: u8, keep_empty: bool) -> Op
     let canvas_len = sw * sh
 
     let canvas: Vec<u16> = Vec.filled<u16>(canvas_len, 0xFFFFu16)
-    let raw_u8: Vec<u8> = Vec.with_capacity<u8>(canvas_len)
-    let mask_u8: Vec<u8> = Vec.with_capacity<u8>(if level >= 2 { canvas_len } else { 0u64 })
-    let mask_pos: Vec<u32> = Vec.with_capacity<u32>(if level >= 2 { canvas_len } else { 0u64 })
+    let raw_u8: Vec<u8> = Vec.filled<u8>(canvas_len, 0u8)
+    let raw_pos: Vec<u32> = []
+    let mask_u8: Vec<u8> = Vec.filled<u8>(if level >= 2 { canvas_len } else { 0u64 }, 0u8)
+    let mask_pos: Vec<u32> = []
     let used_rect: Vec<bool> = Vec.filled<bool>(gct_len, false)
     let used_mask: Vec<bool> = Vec.filled<bool>(gct_len, false)
     let global_used: Vec<bool> = Vec.filled<bool>(gct_len, false)
@@ -1352,6 +1329,7 @@ priv fn optimize_indexed_nodisp(gif: GifFile, level: u8, keep_empty: bool) -> Op
 
     for frame in gif.frames {
         let gce = gce_or_default(frame.gce, 0u8)
+        let trans_u16 = trans_sentinel(gce.transparent_index)
         let fl = frame.left.to_u64()
         let ft = frame.top.to_u64()
         let fw = frame.width.to_u64()
@@ -1373,9 +1351,8 @@ priv fn optimize_indexed_nodisp(gif: GifFile, level: u8, keep_empty: bool) -> Op
             let drow = y * sw
             let x = fl
             while x < x1 {
-                let sidx = indices[srow + (x - fl)]
-                let is_t = match gce.transparent_index { .Some(ti) => sidx == ti, .None => false }
-                if !is_t && canvas[drow + x] != sidx.to_u16() {
+                let sidx = indices[srow + (x - fl)].to_u16()
+                if sidx != trans_u16 && canvas[drow + x] != sidx {
                     if !found {
                         min_x = x; max_x = x; min_y = y; max_y = y; found = true
                     } else {
@@ -1392,16 +1369,24 @@ priv fn optimize_indexed_nodisp(gif: GifFile, level: u8, keep_empty: bool) -> Op
         if !found {
             if can_merge_empty(out_frames.view_of(), frame, gce, keep_empty, false) {
                 merge_delay_into_last(mut out_frames, gce.delay_cs)
-            } else if sw == 0 || sh == 0 {
-                let raw_sub = lzw_encode_sub_blocks_reuse(gct_min_cs, [], mut enc_scratch)?
-                out_frames.push(make_frame(0u16, 0u16, 0u16, 0u16, false, false, .None, .Some(GraphicControlExt { disposal: 1u8, user_input: gce.user_input, transparent_index: .None, delay_cs: gce.delay_cs }), frame.leading_extensions.view_of(), gct_min_cs, move raw_sub))
             } else {
-                let c0 = canvas[0]
-                let (p0, ti0): (u8, Option<u8>) = if c0 == 0xFFFFu16 { (0u8, .Some(0u8)) } else { (c0.to_u8(), .None) }
-                let one: [u8; 1] = [p0]
-                record_used(mut global_used, one, ti0)
-                let raw_sub = lzw_encode_sub_blocks_reuse(gct_min_cs, one, mut enc_scratch)?
-                out_frames.push(make_frame(0u16, 0u16, 1u16, 1u16, false, false, .None, .Some(GraphicControlExt { disposal: 1u8, user_input: gce.user_input, transparent_index: ti0, delay_cs: gce.delay_cs }), frame.leading_extensions.view_of(), gct_min_cs, move raw_sub))
+                let (dw, ti0): (u16, Option<u8>) = if sw == 0 || sh == 0 {
+                    (0u16, .None)
+                } else if canvas[0] == 0xFFFFu16 {
+                    (1u16, .Some(0u8))
+                } else {
+                    (1u16, .None)
+                }
+                if dw == 1u16 {
+                    raw_u8[0] = if ti0.is_some() { 0u8 } else { canvas[0].to_u8() }
+                    record_used(mut global_used, raw_u8.view_of()[0..1], ti0)
+                }
+                let raw_sub = lzw_encode_sub_blocks_reuse(gct_min_cs, raw_u8.view_of()[0..dw.to_u64()], mut enc_scratch)?
+                out_frames.push(make_frame(
+                    0u16, 0u16, dw, dw, false, false, .None,
+                    .Some(GraphicControlExt { disposal: 1u8, user_input: gce.user_input, transparent_index: ti0, delay_cs: gce.delay_cs }),
+                    frame.leading_extensions.view_of(), gct_min_cs, move raw_sub,
+                ))
             }
             continue
         }
@@ -1410,15 +1395,12 @@ priv fn optimize_indexed_nodisp(gif: GifFile, level: u8, keep_empty: bool) -> Op
         let bh = max_y - min_y + 1
         let rect_len = bw * bh
         let try_mask = level >= 2
-        raw_u8.clear()
-        raw_u8.reserve(rect_len)
+        raw_pos.clear()
+        for k in 0..gct_len { used_rect[k] = false }
         if try_mask {
-            mask_u8.clear()
-            mask_u8.reserve(rect_len)
             mask_pos.clear()
             for k in 0..gct_len { used_mask[k] = false }
         }
-        let has_trans = false
         let any_masked = false
         let pos_i: u32 = 0u32
         let ry = min_y
@@ -1427,26 +1409,33 @@ priv fn optimize_indexed_nodisp(gif: GifFile, level: u8, keep_empty: bool) -> Op
             let drow = ry * sw
             let rx = min_x
             while rx <= max_x {
+                let pi = pos_i.to_u64()
                 let cp = canvas[drow + rx]
-                let sidx = indices[srow + (rx - fl)]
-                let is_t = match gce.transparent_index { .Some(ti) => sidx == ti, .None => false }
-                let next_v: u16 = if is_t { cp } else { sidx.to_u16() }
-                if next_v == cp { any_masked = true }
+                let sidx = indices[srow + (rx - fl)].to_u16()
+                let next_v: u16 = if sidx == trans_u16 { cp } else { sidx }
+                let same = next_v == cp
+                if same { any_masked = true }
                 if next_v == 0xFFFFu16 {
-                    has_trans = true
-                    raw_u8.push(0u8)
-                } else {
-                    raw_u8.push(next_v.to_u8())
-                }
-                if try_mask {
-                    if next_v == cp || next_v == 0xFFFFu16 {
-                        mask_u8.push(0u8)
+                    raw_u8[pi] = 0u8
+                    raw_pos.push(pos_i)
+                    if try_mask {
+                        mask_u8[pi] = 0u8
                         mask_pos.push(pos_i)
-                    } else {
-                        let nb = next_v.to_u8()
-                        mask_u8.push(nb)
-                        let nu = nb.to_u64()
-                        if nu < gct_len { used_mask[nu] = true }
+                    }
+                } else {
+                    let nb = next_v.to_u8()
+                    let nu = nb.to_u64()
+                    let in_gct = nu < gct_len
+                    raw_u8[pi] = nb
+                    if in_gct { used_rect[nu] = true }
+                    if try_mask {
+                        if same {
+                            mask_u8[pi] = 0u8
+                            mask_pos.push(pos_i)
+                        } else {
+                            mask_u8[pi] = nb
+                            if in_gct { used_mask[nu] = true }
+                        }
                     }
                 }
                 canvas[drow + rx] = next_v
@@ -1456,50 +1445,22 @@ priv fn optimize_indexed_nodisp(gif: GifFile, level: u8, keep_empty: bool) -> Op
             ry = ry + 1
         }
 
-        let raw_ti: Option<u8> = if has_trans {
-            for k in 0..gct_len { used_rect[k] = false }
-            let ry2 = min_y
-            while ry2 <= max_y {
-                let drow = ry2 * sw
-                let rx2 = min_x
-                while rx2 <= max_x {
-                    let v = canvas[drow + rx2]
-                    if v != 0xFFFFu16 {
-                        let vu = v.to_u64()
-                        if vu < gct_len { used_rect[vu] = true }
-                    }
-                    rx2 = rx2 + 1
-                }
-                ry2 = ry2 + 1
-            }
+        let raw_ti: Option<u8> = if !raw_pos.is_empty() {
             let .Some(ti) = find_free_slot(used_rect.view_of(), gce.transparent_index) else { return .None }
-            let wi: u64 = 0
-            let ry3 = min_y
-            while ry3 <= max_y {
-                let drow = ry3 * sw
-                let rx3 = min_x
-                while rx3 <= max_x {
-                    if canvas[drow + rx3] == 0xFFFFu16 { raw_u8[wi] = ti }
-                    wi = wi + 1
-                    rx3 = rx3 + 1
-                }
-                ry3 = ry3 + 1
-            }
+            patch_positions(mut raw_u8, raw_pos.view_of(), ti)
             .Some(ti)
         } else {
             .None
         }
 
-        let best_sub = lzw_encode_sub_blocks_reuse(gct_min_cs, raw_u8.view_of(), mut enc_scratch)?
+        let best_sub = lzw_encode_sub_blocks_reuse(gct_min_cs, raw_u8.view_of()[0..rect_len], mut enc_scratch)?
         let best_ti = raw_ti
         let used_mask_winner = false
         if try_mask && any_masked {
             let pref = if gce.transparent_index.is_some() { gce.transparent_index } else { raw_ti }
             if find_free_slot(used_mask.view_of(), pref) is .Some(mti) {
-                for mp in mask_pos {
-                    mask_u8[mp.to_u64()] = mti
-                }
-                let msub = lzw_encode_sub_blocks_reuse(gct_min_cs, mask_u8.view_of(), mut enc_scratch)?
+                patch_positions(mut mask_u8, mask_pos.view_of(), mti)
+                let msub = lzw_encode_sub_blocks_reuse(gct_min_cs, mask_u8.view_of()[0..rect_len], mut enc_scratch)?
                 if msub.len() < best_sub.len() {
                     best_sub = msub
                     best_ti = .Some(mti)
@@ -1512,8 +1473,8 @@ priv fn optimize_indexed_nodisp(gif: GifFile, level: u8, keep_empty: bool) -> Op
             record_used(mut global_used, indices, gce.transparent_index)
             out_frames.push(copy_frame_with_gce(frame, 1u8, gce.user_input, gce.transparent_index, gce.delay_cs))
         } else {
-            let winner: [u8] = if used_mask_winner { mask_u8.view_of() } else { raw_u8.view_of() }
-            record_used(mut global_used, winner, best_ti)
+            let w_used = if used_mask_winner { used_mask.view_of() } else { used_rect.view_of() }
+            merge_used_flags(mut global_used, w_used, best_ti)
             out_frames.push(make_frame(
                 min_x.to_u16(), min_y.to_u16(), bw.to_u16(), bh.to_u16(), false, false,
                 .None, .Some(GraphicControlExt { disposal: 1u8, user_input: gce.user_input, transparent_index: best_ti, delay_cs: gce.delay_cs }),
@@ -1522,21 +1483,7 @@ priv fn optimize_indexed_nodisp(gif: GifFile, level: u8, keep_empty: bool) -> Op
         }
     }
 
-    let result = GifFile {
-        version: gif.version,
-        screen: ScreenDescriptor {
-            width: gif.screen.width, height: gif.screen.height,
-            color_resolution: gif.screen.color_resolution, sorted: gif.screen.sorted,
-            bg_color_index: gif.screen.bg_color_index, pixel_aspect_ratio: gif.screen.pixel_aspect_ratio,
-            global_color_table: .Some(clone_color_table(gct)),
-        },
-        loop_count: gif.loop_count, frames: out_frames,
-        trailing_extensions: clone_extensions(gif.trailing_extensions.view_of()),
-    }
-    if level >= 2 {
-        compact_global_gct_if_smaller(mut result, global_used.view_of(), level >= 3)?
-    }
-    .Some(result)
+    .Some((out_frames, global_used))
 }
 
 /// Optimizes a GIF using changed bounding sub-rectangles (`level = 1`),
@@ -1547,8 +1494,12 @@ pub fn optimize_gif(gif: GifFile, level: u8, keep_empty: bool) -> GifFile fails 
         return clone_gif_file(gif)
     }
     if can_use_indexed(gif) && all_frames_nodisp(gif) {
-        if optimize_indexed_nodisp(gif, level, keep_empty)? is .Some(fast) {
-            return fast
+        if optimize_indexed_nodisp(gif, level, keep_empty)? is .Some((fast_frames, g_used)) {
+            let result = build_result_gif(gif, move clone_color_table_opt(gif.screen.global_color_table), move fast_frames)
+            if level >= 2 {
+                compact_global_gct_if_smaller(mut result, g_used.view_of(), level >= 3)?
+            }
+            return result
         }
     }
     let sw = gif.screen.width.to_u64()
@@ -1639,21 +1590,7 @@ pub fn optimize_gif(gif: GifFile, level: u8, keep_empty: bool) -> GifFile fails 
         orig_prev = next_orig_prev
     }
 
-    let result = GifFile {
-        version: gif.version,
-        screen: ScreenDescriptor {
-            width: gif.screen.width,
-            height: gif.screen.height,
-            color_resolution: gif.screen.color_resolution,
-            sorted: gif.screen.sorted,
-            bg_color_index: gif.screen.bg_color_index,
-            pixel_aspect_ratio: gif.screen.pixel_aspect_ratio,
-            global_color_table: out_gct,
-        },
-        loop_count: gif.loop_count,
-        frames: out_frames,
-        trailing_extensions: clone_extensions(gif.trailing_extensions.view_of()),
-    }
+    let result = build_result_gif(gif, move out_gct, move out_frames)
 
     if level >= 2 {
         promote_shared_lct_to_gct(mut result)
