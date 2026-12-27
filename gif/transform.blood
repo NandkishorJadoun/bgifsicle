@@ -1112,8 +1112,8 @@ priv fn try_resize_subrects_direct(
                     }
                 } else {
                     let lut = PaletteLut.from_colors_skip(cols, gce.transparent_index)
-                    let c = RgbCache.new()
-                    map_and_dither_reuse(resized.view_of(), nw, nh, cols, dither, gce.transparent_index, lut, mut c)
+                    lct_cache.clear()
+                    map_and_dither_reuse(resized.view_of(), nw, nh, cols, dither, gce.transparent_index, lut, mut lct_cache)
                 }
             },
         }

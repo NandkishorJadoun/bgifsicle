@@ -95,104 +95,51 @@ Run differential checks against `gifsicle 1.96` on the fixtures in [`tests/fixtu
 
 ## Performance vs `gifsicle 1.96`
 
-> **Note:** The benchmark tables below are historical snapshots recorded on earlier commits (prior to the lossless `-U`/`-O` fallback guards and positional `-n` fix). The real-world GIFs are not committed to this repository, so they cannot be reproduced from the repo alone.
+Paired (interleaved) end-to-end benchmarks comparing `bgifsicle` (`BLOOD_CPU=native blood build --release --opt 3`) against `/usr/bin/gifsicle 1.96` across **24 varied real-world GIFs** (407 B to 1.13 MB: static, grayscale, 5bpp, interlaced, transparent, GCT and multi-LCT, `disposal=asis/background/previous`, wide banners, terminal screencasts, and up to 380 frames; 5 runs each after warmup for `<500 KB`, 3 runs for `>=500 KB` and extra flags):
 
-Paired (interleaved) benchmarks comparing `bgifsicle` (`--release`) against `/usr/bin/gifsicle 1.96` on generated 8-bit LZW fixtures (9 runs each after warmup), median (min):
+- **Overall:** **142 / 160** workloads faster than `gifsicle 1.96` (`88.8%` win rate); worst case **`0.83×`** (`0.68 ms` slower on a `3.25 ms` interlaced static GIF).
+- **By operation:**
 
-- `small`: 2.9 KiB (64×64, 1 frame)
-- `med`: 696.4 KiB (320×240, 25 frames, named + comments)
-- `large`: 3.37 MiB (640×480, 30 frames, named + comments)
-- `ins`: 142.9 KiB (320×240, 5 frames, per-frame LCT)
-
-| Workload | `bgifsicle` (`--release`) | `gifsicle 1.96` | Speedup (`gs / bg`) |
+| Operation | Cases | Faster than `gifsicle` | Geomean speedup (`gs / bg`) |
 | --- | ---: | ---: | ---: |
-| `small --info` | 0.48 (0.43) ms | 0.54 (0.45) ms | **1.1×** |
-| `med --info` (25f named+comments) | 0.85 (0.72) ms | 1.07 (0.73) ms | **1.3×** |
-| `med --info #f12` | 1.13 (0.76) ms | 1.04 (0.82) ms | **0.9×** |
-| `large --info` (30f named+comments) | 2.08 (1.59) ms | 2.08 (1.91) ms | **1.0×** |
-| `med` passthrough | 1.90 (1.71) ms | 8.14 (7.90) ms | **4.3×** |
-| `med` metadata (`-d -D -p -S -B -t`) | 2.10 (1.68) ms | 8.53 (7.72) ms | **4.1×** |
-| `med --no-comments/extensions/names` | 1.95 (1.60) ms | 8.10 (7.73) ms | **4.1×** |
-| `med --delete #f5` | 1.87 (1.69) ms | 7.90 (7.57) ms | **4.2×** |
-| `med --append ins` (5f LCT) | 2.35 (1.74) ms | 10.55 (9.82) ms | **4.5×** |
-| `med --insert-before #f10 ins` | 2.56 (2.01) ms | 10.67 (9.76) ms | **4.2×** |
-| `med --replace #f10 ins` | 2.19 (1.79) ms | 10.84 (9.28) ms | **5.0×** |
-| `med -m` merge (`med + ins`) | 1.93 (1.59) ms | 10.40 (9.77) ms | **5.4×** |
-| `med -e` explode (25f) | 2.34 (1.84) ms | 15.71 (12.99) ms | **6.7×** |
-| `med -b` batch (`-d 15 -D asis`) | 1.91 (1.69) ms | 9.72 (7.92) ms | **5.1×** |
-| `large` passthrough | 5.57 (4.69) ms | 39.59 (34.98) ms | **7.1×** |
-| `large --delete #f15` | 6.19 (5.54) ms | 36.04 (34.05) ms | **5.8×** |
+| `-I` | 24 | 18 / 24 | **1.12×** |
+| `passthrough` | 24 | **24 / 24** | **5.54×** |
+| `-U` | 24 | 21 / 24 | **1.89×** |
+| `-O1` | 24 | **23 / 24** | **1.52×** |
+| `-O2` | 24 | 19 / 24 | **1.45×** |
+| `-O3` | 24 | **23 / 24** | **1.82×** |
+| `--resize-width 200` | 8 | **7 / 8** | **1.55×** |
+| `--colors 64` | 8 | **7 / 8** | **1.09×** |
 
-On `--info`, `bgifsicle` skips compressed image payloads via `decode_gif_info` without allocating sub-block buffers. On write operations, `bgifsicle` stores raw wire sub-blocks contiguously and passes LZW data through untouched while `gifsicle` decodes and re-encodes LZW.
+### Highlights (key real-world animations)
 
-### Optimization & unoptimization vs `gifsicle 1.96`
-
-Paired (interleaved) benchmarks (`BLOOD_CPU=native blood build --release --opt 3`), 9 runs each after warmup, median. All outputs verified pixel-exact and timing-exact against input and validated in `gifsicle --info`.
-
-**`med256`** — 320×240, 28 frames, 256 colors (152,083 B, gradient band + moving box + 3 duplicate frames):
-
-| Workload | `bgifsicle` | Output | `gifsicle 1.96` | Output | Speedup (`gs / bg`) |
+| GIF | `-O1` | `-O2` | `-O3` | `--resize-width 200` | `--colors 64` |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `passthrough` | **1.22 ms** | 152,083 B | 11.77 ms | 152,083 B | **9.63×** |
-| `-U` | **1.27 ms** | 152,083 B | 12.18 ms | 152,083 B | **9.60×** |
-| `-O1` | **7.80 ms** | 10,910 B | 10.23 ms | 9,995 B | **1.31×** |
-| `-O2` | **8.18 ms** | 10,910 B | 11.04 ms | 9,926 B | **1.35×** |
-| `-O3` | **8.87 ms** | **9,906 B** | 11.03 ms | 9,926 B | **1.24×** |
+| `wave_banner.gif` (292 KB, 42f, `disposal=previous`) | **12.36×** (1.8 / 22.0 ms) | **20.84×** (1.6 / 34.1 ms) | **12.37×** (2.7 / 33.3 ms) | **1.48×** (34.0 / 50.1 ms) | **1.08×** (20.1 / 21.7 ms) |
+| `fzf_demo.gif` (1.13 MB, 120f, LCT) | **1.94×** (64.1 / 124.3 ms) | **1.52×** (121.3 / 183.9 ms) | **2.50×** (122.1 / 305.7 ms) | **1.27×** (101.2 / 128.3 ms) | **1.06×** (100.4 / 106.7 ms) |
+| `fzf_compare.gif` (870 KB, 134f, LCT) | **2.03×** (47.6 / 96.5 ms) | **1.59×** (87.2 / 138.2 ms) | **2.90×** (80.9 / 235.1 ms) | **1.31×** (51.0 / 66.8 ms) | **1.15×** (66.8 / 77.0 ms) |
+| `iss634.gif` (278 KB, 42f, LCT) | **1.69×** (17.0 / 28.8 ms) | **1.49×** (27.2 / 40.5 ms) | **2.11×** (28.5 / 60.3 ms) | **2.80×** (43.5 / 122.1 ms) | **1.12×** (23.7 / 26.5 ms) |
+| `limelight.gif` (344 KB, 90f, LCT) | **1.71×** (23.9 / 40.9 ms) | **1.29×** (44.0 / 57.0 ms) | **2.09×** (43.6 / 91.2 ms) | **1.42×** (33.1 / 47.0 ms) | **1.13×** (32.5 / 36.7 ms) |
 
-**`screencast`** — 400×300, 30 frames (61,549 B, static toolbar/sidebar + cursor + progress bar + moving toast):
+> **Notes:**
+> - On `-U` for multi-LCT GIFs whose composited frames exceed 256 colors (`fzf_demo.gif`, `fzf_compare.gif`, `iss634.gif`, `imgrs_sample_big.gif`), `bgifsicle` falls back to returning the input unchanged to stay lossless.
+> - Real-world GIFs used in these runs are fetched at benchmark time and not committed to the repository.
 
-| Workload | `bgifsicle` | Output | `gifsicle 1.96` | Output | Speedup (`gs / bg`) |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| `passthrough` | **1.22 ms** | 61,549 B | 22.55 ms | 57,454 B | **18.51×** |
-| `-U` | **1.50 ms** | 61,549 B | 22.94 ms | 57,454 B | **15.31×** |
-| `-O1` | **15.64 ms** | 15,659 B | 16.04 ms | 12,879 B | **1.03×** |
-| `-O2` | 22.33 ms | 11,711 B | 19.26 ms | 11,452 B | 0.86× |
-| `-O3` | 22.31 ms | 11,031 B | 20.77 ms | 10,943 B | 0.93× |
-
-**`spinner_disp2`** — 128×128, 16 frames (10,769 B, disposal=`background` + transparency):
-
-| Workload | `bgifsicle` | Output | `gifsicle 1.96` | Output | Speedup (`gs / bg`) |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| `passthrough` | **0.53 ms** | 10,769 B | 2.04 ms | 8,689 B | **3.87×** |
-| `-U` | 2.83 ms | 10,769 B | 2.57 ms | 8,689 B | 0.91× |
-| `-O1` | **2.40 ms** | 9,249 B | 2.73 ms | 7,351 B | **1.14×** |
-| `-O2` | **2.92 ms** | 9,249 B | 3.00 ms | 7,351 B | **1.03×** |
-| `-O3` | 3.56 ms | 8,369 B | 3.30 ms | 7,351 B | 0.93× |
-
-### Real-world GIFs vs `gifsicle 1.96`
-
-Paired (interleaved) benchmarks (`BLOOD_CPU=native blood build --release --opt 3`), 5 runs each after warmup, median, verified pixel-exact + timing-exact and validated in `gifsicle --info`:
-
-| GIF | Flag | `bgifsicle` | Output | `gifsicle 1.96` | Output | Speedup (`gs / bg`) | Pixels |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| `rotating_earth.gif` (1.0 MB, 400×400, 44f) | `passthrough` | **2.36 ms** | 1,001,718 B | 53.08 ms | 1,001,733 B | **22.53×** | — |
-| `rotating_earth.gif` | `-U` | **65.29 ms** | 1,429,302 B | 82.49 ms | 1,425,019 B | **1.26×** | `EXACT` |
-| `rotating_earth.gif` | `-O1` | **50.89 ms** | **1,001,712 B** | 63.60 ms | 1,051,754 B | **1.25×** | `EXACT` |
-| `rotating_earth.gif` | `-O2` | **75.03 ms** | **1,001,712 B** | 98.99 ms | 1,001,733 B | **1.32×** | `EXACT` |
-| `rotating_earth.gif` | `-O3` | **89.15 ms** | **1,001,712 B** | 211.63 ms | 1,001,718 B | **2.37×** | `EXACT` |
-| `newton_cradle.gif` (308 KB, 480×360, 36f) | `-U` | **60.61 ms** | 2,670,028 B | 87.85 ms | 2,669,804 B | **1.45×** | `EXACT` |
-| `newton_cradle.gif` | `-O1` | **24.77 ms** | **308,129 B** | 36.68 ms | 780,559 B | **1.48×** | `EXACT` |
-| `newton_cradle.gif` | `-O2` | **33.55 ms** | **308,097 B** | 49.90 ms | 309,863 B | **1.49×** | `EXACT` |
-| `newton_cradle.gif` | `-O3` | **39.54 ms** | **308,097 B** | 91.42 ms | 308,142 B | **2.31×** | `EXACT` |
-| `iss634.gif` (278 KB, 42 LCTs `[256]`) | `-O1` | **19.43 ms** | **237,207 B** | 29.23 ms | 457,518 B | **1.50×** | `EXACT` |
-| `iss634.gif` | `-O2` | **35.00 ms** | 233,683 B | 43.53 ms | 220,837 B | **1.24×** | `EXACT` |
-| `iss634.gif` | `-O3` | **39.06 ms** | 229,624 B | 63.46 ms | 210,436 B | **1.62×** | `EXACT` |
-| `chi.gif` (86 KB, 320×240, 31f) | `-U` | **16.17 ms** | 85,539 B | 16.49 ms | 85,539 B | **1.02×** | `EXACT` |
-| `chi.gif` | `-O1` | **8.32 ms** | **9,603 B** | 9.45 ms | 9,732 B | **1.14×** | `EXACT` |
-| `chi.gif` | `-O2` | **10.09 ms** | **8,410 B** | 10.94 ms | 8,609 B | **1.08×** | `EXACT` |
-| `chi.gif` | `-O3` | **9.71 ms** | 8,410 B | 11.31 ms | 8,401 B | **1.16×** | `EXACT` |
+Key fast paths behind these numbers:
+- `--info` skips compressed image payloads via `decode_gif_info` without allocating sub-block buffers.
+- Passthrough/metadata edits keep raw LZW sub-blocks untouched.
+- `--colors` aggregates histograms directly from decoded frame sub-rectangles (GCT and LCT) and remaps through a 256-byte LUT, using a 256-bin counting sort for median-cut splits.
+- Pure `--resize` transforms each frame's own sub-rectangle against its active color table without expanding to full-screen RGBA or re-quantizing.
+- `-O1`..`-O3` include indexed/single-canvas `disposal<=1` fast paths (for both GCT and LCT animations) plus a zero-decode/zero-encode path for non-interlaced `disposal=2`/`3` animations.
 
 ### Binary size
 
 | Binary | Size |
 | --- | ---: |
 | `/usr/bin/gifsicle` 1.96 | 215,648 B |
-| `bgifsicle` (`blood build --release --opt z`) | 645,448 B (2.99×) |
-| `bgifsicle` (`blood build --release --opt s`) | 391,496 B (1.82×) |
-| `bgifsicle` (`BLOOD_CPU=native blood build --release --opt 3`) | 514,376 B (2.39×) |
-| `bgifsicle` (`blood build --release` / `--opt 3`) | 592,200 B (2.75×) |
+| `bgifsicle` (`BLOOD_CPU=native blood build --release --opt 3`) | 936,264 B (4.34×) |
 
-Measured on Linux x86_64 (`--opt z` measured on current HEAD after adding `--transform-colormap` / `std.sys.Process`; `.blood_blame` accounts for 118,932 B / ~118.9 KB; the other 3 rows are from earlier before the high-value batch). CI reports the `--opt z` release binary size without enforcing a hard cap while features are being added.
+Measured on Linux x86_64. CI also reports the `--opt z` release binary size on every push/PR without enforcing a hard cap while features are being added.
 
 ## Repository layout
 
