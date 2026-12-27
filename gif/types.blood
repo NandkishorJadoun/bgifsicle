@@ -1,6 +1,6 @@
 namespace bgifsicle.gif
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq)
 pub struct Rgb {
     pub r: u8
     pub g: u8
@@ -48,7 +48,7 @@ pub struct ScreenDescriptor {
     pub global_color_table: Option<ColorTable>
 }
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq)
 pub struct GraphicControlExt {
     pub disposal: u8
     pub user_input: bool
@@ -93,13 +93,13 @@ pub struct Frame {
     pub image_data: ImageData
 }
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq)
 pub enum GifVersion {
     V87a,
     V89a,
 }
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq)
 pub enum LoopCount {
     None,
     Forever,
@@ -114,46 +114,200 @@ pub struct GifFile {
     pub trailing_extensions: Vec<ExtensionBlock>
 }
 
-@derive(Show)
+@derive(Copy)
 pub enum GifError {
     InvalidHeader,
     UnexpectedEof,
+    TruncatedGce,
     InvalidBlock { label: u8 },
     InvalidLzwCodeSize { size: u8 },
     InvalidLzwData,
-    InvalidFormat { msg: str },
 }
 
 pub fn GifError.message(e: GifError) -> str {
     match e {
-        .InvalidHeader => "not a GIF file (invalid GIF87a/GIF89a header)",
-        .UnexpectedEof => "unexpected end of GIF stream",
-        .InvalidBlock { label } => "unknown GIF block introducer $label",
-        .InvalidLzwCodeSize { size } => "invalid LZW minimum code size $size",
-        .InvalidLzwData => "corrupt LZW image data",
-        .InvalidFormat { msg } => msg.clone(),
+        .InvalidHeader => "invalid GIF header",
+        .UnexpectedEof => "unexpected EOF",
+        .TruncatedGce => "truncated GCE",
+        .InvalidBlock { label } => {
+            let s = "unknown GIF block "
+            std.text.push_u64(mut s, label.to_u64())
+            s
+        },
+        .InvalidLzwCodeSize { size } => {
+            let s = "invalid LZW code size "
+            std.text.push_u64(mut s, size.to_u64())
+            s
+        },
+        .InvalidLzwData => "corrupt LZW data",
     }
+}
+
+pub fn clone_bytes(src: [u8]) -> Vec<u8> {
+    let n = src.len()
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    for b in src {
+        out.push(b)
+    }
+    out
+}
+
+pub fn clone_color_table(ct: ColorTable) -> ColorTable {
+    let colors: Vec<Rgb> = Vec.with_capacity<Rgb>(ct.colors.len())
+    for c in ct.colors {
+        colors.push(c)
+    }
+    ColorTable { colors }
+}
+
+pub fn clone_color_table_opt(ct: Option<ColorTable>) -> Option<ColorTable> {
+    match ct {
+        .Some(c) => .Some(clone_color_table(c)),
+        .None => .None,
+    }
+}
+
+pub fn color_tables_equal_opt(a: Option<ColorTable>, b: Option<ColorTable>) -> bool {
+    match (a, b) {
+        (.Some(ca), .Some(cb)) => ca.equals(cb),
+        (.None, .None) => true,
+        _ => false,
+    }
+}
+
+pub fn clone_extension(ext: ExtensionBlock) -> ExtensionBlock {
+    let sub_blocks: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(ext.sub_blocks.len())
+    for blk in ext.sub_blocks {
+        sub_blocks.push(clone_bytes(blk))
+    }
+    ExtensionBlock { label: ext.label, sub_blocks }
+}
+
+pub fn clone_extensions(exts: [ExtensionBlock]) -> Vec<ExtensionBlock> {
+    let out: Vec<ExtensionBlock> = Vec.with_capacity<ExtensionBlock>(exts.len())
+    for e in exts {
+        out.push(clone_extension(e))
+    }
+    out
+}
+
+pub fn clone_frame(f: Frame) -> Frame {
+    Frame {
+        left: f.left,
+        top: f.top,
+        width: f.width,
+        height: f.height,
+        interlaced: f.interlaced,
+        sorted: f.sorted,
+        local_color_table: clone_color_table_opt(f.local_color_table),
+        gce: f.gce,
+        leading_extensions: clone_extensions(f.leading_extensions),
+        image_data: ImageData {
+            lzw_min_code_size: f.image_data.lzw_min_code_size,
+            raw_sub_blocks: clone_bytes(f.image_data.raw_sub_blocks),
+        },
+    }
+}
+
+pub fn color_table_byte_len(ct: ColorTable) -> u64 {
+    (1u64 << (ct.size_bits().to_u64() + 1)) * 3
+}
+
+@overflow(wrap)
+pub fn nearest_rgb(colors: [Rgb], r: u8, g: u8, b: u8, skip_idx: Option<u8>) -> u64 {
+    let best_idx: u64 = 0
+    let best_dist: i64 = 1_000_000_000i64
+    let i: u64 = 0
+    for c in colors {
+        if skip_idx is .Some(sk) {
+            if i.to_u8() == sk {
+                i = i + 1
+                continue
+            }
+        }
+        let dr = c.r.to_i64() - r.to_i64()
+        let dg = c.g.to_i64() - g.to_i64()
+        let db = c.b.to_i64() - b.to_i64()
+        let d = dr * dr + dg * dg + db * db
+        if d < best_dist {
+            best_dist = d
+            best_idx = i
+            if d == 0 {
+                break
+            }
+        }
+        i = i + 1
+    }
+    best_idx
+}
+
+priv fn decode_utf8_lossy(data: [u8]) -> str {
+    let out = std.text.with_capacity(data.len())
+    let n = data.len()
+    let i: u64 = 0
+    while i < n {
+        let b0 = data[i]
+        if b0 < 0x80u8 {
+            out.push_byte(b0)
+            i = i + 1
+        } else if b0 >= 0xC2u8 && b0 <= 0xDFu8 && i + 1 < n {
+            let b1 = data[i + 1]
+            if (b1 & 0xC0u8) == 0x80u8 {
+                let cp = ((b0 & 0x1Fu8).to_u32() << 6) | (b1 & 0x3Fu8).to_u32()
+                out.push_scalar(cp)
+                i = i + 2
+            } else {
+                out.push_scalar(0xFFFDu32)
+                i = i + 1
+            }
+        } else if b0 >= 0xE0u8 && b0 <= 0xEFu8 && i + 2 < n {
+            let b1 = data[i + 1]
+            let b2 = data[i + 2]
+            let valid_b1 = (b1 & 0xC0u8) == 0x80u8
+                && (b0 != 0xE0u8 || b1 >= 0xA0u8)
+                && (b0 != 0xEDu8 || b1 < 0xA0u8)
+            if valid_b1 && (b2 & 0xC0u8) == 0x80u8 {
+                let cp = ((b0 & 0x0Fu8).to_u32() << 12) | ((b1 & 0x3Fu8).to_u32() << 6) | (b2 & 0x3Fu8).to_u32()
+                out.push_scalar(cp)
+                i = i + 3
+            } else {
+                out.push_scalar(0xFFFDu32)
+                i = i + 1
+            }
+        } else if b0 >= 0xF0u8 && b0 <= 0xF4u8 && i + 3 < n {
+            let b1 = data[i + 1]
+            let b2 = data[i + 2]
+            let b3 = data[i + 3]
+            let valid_b1 = (b1 & 0xC0u8) == 0x80u8
+                && (b0 != 0xF0u8 || b1 >= 0x90u8)
+                && (b0 != 0xF4u8 || b1 < 0x90u8)
+            if valid_b1 && (b2 & 0xC0u8) == 0x80u8 && (b3 & 0xC0u8) == 0x80u8 {
+                let cp = ((b0 & 0x07u8).to_u32() << 18) | ((b1 & 0x3Fu8).to_u32() << 12) | ((b2 & 0x3Fu8).to_u32() << 6) | (b3 & 0x3Fu8).to_u32()
+                out.push_scalar(cp)
+                i = i + 4
+            } else {
+                out.push_scalar(0xFFFDu32)
+                i = i + 1
+            }
+        } else {
+            out.push_scalar(0xFFFDu32)
+            i = i + 1
+        }
+    }
+    out
 }
 
 pub fn Frame.name(f: Frame) -> Option<str> {
     for ext in f.leading_extensions {
         if ext.is_name() {
-            return .Some(std.text.from_utf8_lossy(ext.payload()))
+            return .Some(decode_utf8_lossy(ext.payload()))
         }
     }
     .None
 }
 
-pub fn make_comment_extension(text: str) -> ExtensionBlock {
-    let bytes = std.bytes.of_str(text)
-    let sub_blocks = pack_sub_blocks(bytes)
-    ExtensionBlock { label: 0xFEu8, sub_blocks }
-}
-
-pub fn make_name_extension(name: str) -> ExtensionBlock {
-    let bytes = std.bytes.of_str(name)
-    let sub_blocks = pack_sub_blocks(bytes)
-    ExtensionBlock { label: 0xCEu8, sub_blocks }
+pub fn make_text_extension(label: u8, text: str) -> ExtensionBlock {
+    ExtensionBlock { label, sub_blocks: pack_sub_blocks(std.bytes.of_str(text)) }
 }
 
 pub fn pack_sub_blocks(data: [u8]) -> Vec<Vec<u8>> {
@@ -165,17 +319,17 @@ pub fn pack_sub_blocks(data: [u8]) -> Vec<Vec<u8>> {
         }
         let remain = len - pos
         let chunk_len = if remain > 255 { 255 } else { remain }
-        let chunk = std.bytes.Bytes.with_capacity(chunk_len)
-        chunk.push_bytes(data[pos..(pos + chunk_len)])
-        blocks.push(chunk.into_vec())
+        blocks.push(clone_bytes(data[pos..(pos + chunk_len)]))
         continue(pos + chunk_len)
     }
 }
 
 pub fn flatten_sub_blocks(blocks: [Vec<u8>]) -> Vec<u8> {
-    let out = std.bytes.Bytes.new()
+    let out: Vec<u8> = []
     for blk in blocks {
-        out.push_bytes(blk)
+        for b in blk {
+            out.push(b)
+        }
     }
-    out.into_vec()
+    out
 }
