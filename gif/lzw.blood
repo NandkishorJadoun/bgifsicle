@@ -26,8 +26,8 @@ pub struct LzwEncodeScratch {
 
 pub fn LzwEncodeScratch.new() -> LzwEncodeScratch {
     LzwEncodeScratch {
-        keys: Vec.filled<u32>(8192u64, 0u32),
-        vals: Vec.filled<u16>(8192u64, 0u16),
+        keys: Vec.filled<u32>(16384u64, 0u32),
+        vals: Vec.filled<u16>(16384u64, 0u16),
         gen: 0u32,
     }
 }
@@ -35,7 +35,7 @@ pub fn LzwEncodeScratch.new() -> LzwEncodeScratch {
 @overflow(wrap)
 priv fn next_encode_gen(mut scratch: LzwEncodeScratch) -> u32 {
     if scratch.gen >= 4095u32 {
-        for i in 0..8192u64 {
+        for i in 0..16384u64 {
             scratch.keys[i] = 0u32
         }
         scratch.gen = 1u32
@@ -216,6 +216,7 @@ pub fn lzw_decode_raw_into(
 }
 
 @overflow(wrap)
+@inline(always)
 priv fn emit_sub_block_bits(
     code: u64,
     code_size: u64,
@@ -316,7 +317,7 @@ pub fn lzw_encode_sub_blocks_reuse(
     let clear_code: u64 = 1u64 << min_code_size.to_u64()
     let end_code: u64 = clear_code + 1
     let max_table: u64 = 4096
-    let hash_mask: u64 = 8191u64
+    let hash_mask: u64 = 16383u64
 
     let gen_tag: u32 = next_encode_gen(mut scratch)
     let plen = pixels.len()

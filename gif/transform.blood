@@ -148,6 +148,7 @@ priv fn resolve_resize_dims(sw: u64, sh: u64, spec: ResizeSpec) -> (u64, u64) fa
     }
 }
 
+@overflow(wrap)
 priv fn crop_rgba(src: [u32], sw: u64, rect: CropRect) -> Vec<u32> {
     let out: Vec<u32> = Vec.with_capacity<u32>(rect.w * rect.h)
     for dy in 0..rect.h {
@@ -159,6 +160,7 @@ priv fn crop_rgba(src: [u32], sw: u64, rect: CropRect) -> Vec<u32> {
     out
 }
 
+@overflow(wrap)
 priv fn union_opaque_bbox(frames: [RgbaFrame], sw: u64, sh: u64) -> Option<CropRect> {
     let min_x = sw
     let min_y = sh
@@ -190,6 +192,7 @@ priv fn union_opaque_bbox(frames: [RgbaFrame], sw: u64, sh: u64) -> Option<CropR
     }
 }
 
+@overflow(wrap)
 priv fn flip_h_rgba(src: [u32], w: u64, h: u64) -> Vec<u32> {
     let out: Vec<u32> = Vec.with_capacity<u32>(w * h)
     for y in 0..h {
@@ -201,6 +204,7 @@ priv fn flip_h_rgba(src: [u32], w: u64, h: u64) -> Vec<u32> {
     out
 }
 
+@overflow(wrap)
 priv fn flip_v_rgba(src: [u32], w: u64, h: u64) -> Vec<u32> {
     let out: Vec<u32> = Vec.with_capacity<u32>(w * h)
     for y in 0..h {
@@ -212,6 +216,7 @@ priv fn flip_v_rgba(src: [u32], w: u64, h: u64) -> Vec<u32> {
     out
 }
 
+@overflow(wrap)
 priv fn rotate_rgba(src: [u32], w: u64, h: u64, deg: u16) -> (Vec<u32>, u64, u64) {
     if deg == 90u16 {
         let nw = h
@@ -250,6 +255,12 @@ priv fn rotate_rgba(src: [u32], w: u64, h: u64, deg: u16) -> (Vec<u32>, u64, u64
 priv fn clamp_u8_f64(v: f64) -> u8 {
     let r = (v + 0.5).to_i64()
     if r < 0i64 { 0u8 } else if r > 255i64 { 255u8 } else { r.to_u8() }
+}
+
+@inline(always)
+priv fn clamp_u8_f32(v: f32) -> u8 {
+    let r = (v + 0.5f32).to_i32()
+    if r < 0i32 { 0u8 } else if r > 255i32 { 255u8 } else { r.to_u8() }
 }
 
 priv fn sin_f64(x: f64) -> f64 {
@@ -317,26 +328,37 @@ priv struct AxisWeights {
     starts: Vec<u64>
     counts: Vec<u64>
     table_off: Vec<u64>
-    weights: Vec<f64>
+    weights: Vec<f32>
 }
 
 priv struct ResampleScratch {
-    tmp_r: Vec<f64>
-    tmp_g: Vec<f64>
-    tmp_b: Vec<f64>
-    tmp_a: Vec<f64>
-    tmp_w: Vec<f64>
-    acc_r: Vec<f64>
-    acc_g: Vec<f64>
-    acc_b: Vec<f64>
-    acc_a: Vec<f64>
-    acc_w: Vec<f64>
+    tmp_r: Vec<f32>
+    tmp_g: Vec<f32>
+    tmp_b: Vec<f32>
+    tmp_a: Vec<f32>
+    acc_r: Vec<f32>
+    acc_g: Vec<f32>
+    acc_b: Vec<f32>
+    acc_a: Vec<f32>
 }
 
 priv fn ResampleScratch.new() -> ResampleScratch {
     ResampleScratch {
-        tmp_r: [], tmp_g: [], tmp_b: [], tmp_a: [], tmp_w: [],
-        acc_r: [], acc_g: [], acc_b: [], acc_a: [], acc_w: [],
+        tmp_r: [], tmp_g: [], tmp_b: [], tmp_a: [],
+        acc_r: [], acc_g: [], acc_b: [], acc_a: [],
+    }
+}
+
+priv fn normalize_weights_tail(mut weights: Vec<f32>, off: u64, end: u64) {
+    let w_sum = 0.0
+    for i in off..end {
+        w_sum = w_sum + weights[i].to_f64()
+    }
+    if w_sum > 0.0 {
+        let inv = (1.0 / w_sum).to_f32()
+        for i in off..end {
+            weights[i] = weights[i] * inv
+        }
     }
 }
 
@@ -349,7 +371,7 @@ priv fn build_kernel_axis_weights(src_len: u64, dst_len: u64, method: ResizeMeth
     let starts: Vec<u64> = Vec.with_capacity<u64>(dst_len)
     let counts: Vec<u64> = Vec.with_capacity<u64>(dst_len)
     let table_off: Vec<u64> = Vec.with_capacity<u64>(dst_len)
-    let weights: Vec<f64> = Vec.with_capacity<f64>(dst_len * (rad.to_u64() * 2u64 + 3u64))
+    let weights: Vec<f32> = Vec.with_capacity<f32>(dst_len * (rad.to_u64() * 2u64 + 3u64))
 
     for d in 0..dst_len {
         let c = (d.to_f64() + 0.5) * src_f / dst_f - 0.5
@@ -359,8 +381,10 @@ priv fn build_kernel_axis_weights(src_len: u64, dst_len: u64, method: ResizeMeth
         let s1 = if s1_i >= src_len.to_i64() { src_len } else { (s1_i + 1i64).to_u64() }
         let off = weights.len()
         for s in s0..s1 {
-            weights.push(kernel_weight((s.to_f64() - c) / scale, method))
+            weights.push(kernel_weight((s.to_f64() - c) / scale, method).to_f32())
         }
+        let end = weights.len()
+        normalize_weights_tail(mut weights, off, end)
         starts.push(s0)
         counts.push(if s1 > s0 { s1 - s0 } else { 0u64 })
         table_off.push(off)
@@ -374,7 +398,7 @@ priv fn build_box_axis_weights(src_len: u64, dst_len: u64) -> AxisWeights {
     let starts: Vec<u64> = Vec.with_capacity<u64>(dst_len)
     let counts: Vec<u64> = Vec.with_capacity<u64>(dst_len)
     let table_off: Vec<u64> = Vec.with_capacity<u64>(dst_len)
-    let weights: Vec<f64> = Vec.with_capacity<f64>(dst_len * (src_len / dst_len + 3u64))
+    let weights: Vec<f32> = Vec.with_capacity<f32>(dst_len * (src_len / dst_len + 3u64))
 
     for d in 0..dst_len {
         let s0_f = d.to_f64() * src_f / dst_f
@@ -388,8 +412,10 @@ priv fn build_box_axis_weights(src_len: u64, dst_len: u64) -> AxisWeights {
             let sf = s.to_f64()
             let w_lo = if sf > s0_f { sf } else { s0_f }
             let w_hi = if sf + 1.0 < s1_f { sf + 1.0 } else { s1_f }
-            weights.push(w_hi - w_lo)
+            weights.push((w_hi - w_lo).to_f32())
         }
+        let end = weights.len()
+        normalize_weights_tail(mut weights, off, end)
         starts.push(s0)
         counts.push(if s_end > s0 { s_end - s0 } else { 0u64 })
         table_off.push(off)
@@ -397,7 +423,9 @@ priv fn build_box_axis_weights(src_len: u64, dst_len: u64) -> AxisWeights {
     AxisWeights { starts, counts, table_off, weights }
 }
 
-priv fn apply_separable_resample(
+/// Opaque separable 1D H + 1D V resampling (f32, normalized weights => 3 buffers, zero division in pass 2).
+@overflow(wrap)
+priv fn apply_separable_resample_opaque(
     src: [u32],
     sw: u64,
     sh: u64,
@@ -409,18 +437,101 @@ priv fn apply_separable_resample(
 ) -> Vec<u32> {
     let mid_len = sh * dw
     if scratch.tmp_r.len() < mid_len {
-        scratch.tmp_r = Vec.filled<f64>(mid_len, 0.0)
-        scratch.tmp_g = Vec.filled<f64>(mid_len, 0.0)
-        scratch.tmp_b = Vec.filled<f64>(mid_len, 0.0)
-        scratch.tmp_a = Vec.filled<f64>(mid_len, 0.0)
-        scratch.tmp_w = Vec.filled<f64>(mid_len, 0.0)
+        scratch.tmp_r = Vec.filled<f32>(mid_len, 0.0f32)
+        scratch.tmp_g = Vec.filled<f32>(mid_len, 0.0f32)
+        scratch.tmp_b = Vec.filled<f32>(mid_len, 0.0f32)
     }
     if scratch.acc_r.len() < dw {
-        scratch.acc_r = Vec.filled<f64>(dw, 0.0)
-        scratch.acc_g = Vec.filled<f64>(dw, 0.0)
-        scratch.acc_b = Vec.filled<f64>(dw, 0.0)
-        scratch.acc_a = Vec.filled<f64>(dw, 0.0)
-        scratch.acc_w = Vec.filled<f64>(dw, 0.0)
+        scratch.acc_r = Vec.filled<f32>(dw, 0.0f32)
+        scratch.acc_g = Vec.filled<f32>(dw, 0.0f32)
+        scratch.acc_b = Vec.filled<f32>(dw, 0.0f32)
+    }
+
+    for y in 0..sh {
+        let srow = y * sw
+        let mrow = y * dw
+        for dx in 0..dw {
+            let x0 = xw.starts[dx]
+            let cnt = xw.counts[dx]
+            let off = xw.table_off[dx]
+            let sr = 0.0f32
+            let sg = 0.0f32
+            let sb = 0.0f32
+            for t in 0..cnt {
+                let wx = xw.weights[off + t]
+                let px = src[srow + x0 + t]
+                sr = sr + ((px >> 16) & 0xFFu32).to_f32() * wx
+                sg = sg + ((px >> 8) & 0xFFu32).to_f32() * wx
+                sb = sb + (px & 0xFFu32).to_f32() * wx
+            }
+            let mi = mrow + dx
+            scratch.tmp_r[mi] = sr
+            scratch.tmp_g[mi] = sg
+            scratch.tmp_b[mi] = sb
+        }
+    }
+
+    let out: Vec<u32> = Vec.with_capacity<u32>(dw * dh)
+    for dy in 0..dh {
+        for dx in 0..dw {
+            scratch.acc_r[dx] = 0.0f32
+            scratch.acc_g[dx] = 0.0f32
+            scratch.acc_b[dx] = 0.0f32
+        }
+        let y0 = yw.starts[dy]
+        let cnt = yw.counts[dy]
+        let off = yw.table_off[dy]
+        for t in 0..cnt {
+            let wy = yw.weights[off + t]
+            let mrow = (y0 + t) * dw
+            for dx in 0..dw {
+                let mi = mrow + dx
+                scratch.acc_r[dx] = scratch.acc_r[dx] + scratch.tmp_r[mi] * wy
+                scratch.acc_g[dx] = scratch.acc_g[dx] + scratch.tmp_g[mi] * wy
+                scratch.acc_b[dx] = scratch.acc_b[dx] + scratch.tmp_b[mi] * wy
+            }
+        }
+        for dx in 0..dw {
+            let r = clamp_u8_f32(scratch.acc_r[dx]).to_u32()
+            let g = clamp_u8_f32(scratch.acc_g[dx]).to_u32()
+            let b = clamp_u8_f32(scratch.acc_b[dx]).to_u32()
+            out.push(0xFF000000u32 | (r << 16) | (g << 8) | b)
+        }
+    }
+    out
+}
+
+/// Premultiplied-alpha separable 1D H + 1D V resampling (f32, normalized weights => 4 buffers, no `w` array).
+@overflow(wrap)
+priv fn apply_separable_resample(
+    src: [u32],
+    sw: u64,
+    sh: u64,
+    dw: u64,
+    dh: u64,
+    xw: AxisWeights,
+    yw: AxisWeights,
+    mut scratch: ResampleScratch,
+) -> Vec<u32> {
+    if !has_transparent_pixel(src) {
+        return apply_separable_resample_opaque(src, sw, sh, dw, dh, xw, yw, mut scratch)
+    }
+    let mid_len = sh * dw
+    if scratch.tmp_r.len() < mid_len {
+        scratch.tmp_r = Vec.filled<f32>(mid_len, 0.0f32)
+        scratch.tmp_g = Vec.filled<f32>(mid_len, 0.0f32)
+        scratch.tmp_b = Vec.filled<f32>(mid_len, 0.0f32)
+    }
+    if scratch.tmp_a.len() < mid_len {
+        scratch.tmp_a = Vec.filled<f32>(mid_len, 0.0f32)
+    }
+    if scratch.acc_r.len() < dw {
+        scratch.acc_r = Vec.filled<f32>(dw, 0.0f32)
+        scratch.acc_g = Vec.filled<f32>(dw, 0.0f32)
+        scratch.acc_b = Vec.filled<f32>(dw, 0.0f32)
+    }
+    if scratch.acc_a.len() < dw {
+        scratch.acc_a = Vec.filled<f32>(dw, 0.0f32)
     }
 
     // Pass 1: horizontal 1D resampling (sh x sw -> sh x dw)
@@ -431,21 +542,18 @@ priv fn apply_separable_resample(
             let x0 = xw.starts[dx]
             let cnt = xw.counts[dx]
             let off = xw.table_off[dx]
-            let sr = 0.0
-            let sg = 0.0
-            let sb = 0.0
-            let sa = 0.0
-            let sw_acc = 0.0
+            let sr = 0.0f32
+            let sg = 0.0f32
+            let sb = 0.0f32
+            let sa = 0.0f32
             for t in 0..cnt {
-                let wx = xw.weights[off + t]
-                if wx == 0.0 { continue }
-                sw_acc = sw_acc + wx
                 let px = src[srow + x0 + t]
                 if px != TRANSPARENT_PX {
+                    let wx = xw.weights[off + t]
                     sa = sa + wx
-                    sr = sr + ((px >> 16) & 0xFFu32).to_f64() * wx
-                    sg = sg + ((px >> 8) & 0xFFu32).to_f64() * wx
-                    sb = sb + (px & 0xFFu32).to_f64() * wx
+                    sr = sr + ((px >> 16) & 0xFFu32).to_f32() * wx
+                    sg = sg + ((px >> 8) & 0xFFu32).to_f32() * wx
+                    sb = sb + (px & 0xFFu32).to_f32() * wx
                 }
             }
             let mi = mrow + dx
@@ -453,7 +561,6 @@ priv fn apply_separable_resample(
             scratch.tmp_g[mi] = sg
             scratch.tmp_b[mi] = sb
             scratch.tmp_a[mi] = sa
-            scratch.tmp_w[mi] = sw_acc
         }
     }
 
@@ -461,18 +568,16 @@ priv fn apply_separable_resample(
     let out: Vec<u32> = Vec.with_capacity<u32>(dw * dh)
     for dy in 0..dh {
         for dx in 0..dw {
-            scratch.acc_r[dx] = 0.0
-            scratch.acc_g[dx] = 0.0
-            scratch.acc_b[dx] = 0.0
-            scratch.acc_a[dx] = 0.0
-            scratch.acc_w[dx] = 0.0
+            scratch.acc_r[dx] = 0.0f32
+            scratch.acc_g[dx] = 0.0f32
+            scratch.acc_b[dx] = 0.0f32
+            scratch.acc_a[dx] = 0.0f32
         }
         let y0 = yw.starts[dy]
         let cnt = yw.counts[dy]
         let off = yw.table_off[dy]
         for t in 0..cnt {
             let wy = yw.weights[off + t]
-            if wy == 0.0 { continue }
             let mrow = (y0 + t) * dw
             for dx in 0..dw {
                 let mi = mrow + dx
@@ -480,26 +585,25 @@ priv fn apply_separable_resample(
                 scratch.acc_g[dx] = scratch.acc_g[dx] + scratch.tmp_g[mi] * wy
                 scratch.acc_b[dx] = scratch.acc_b[dx] + scratch.tmp_b[mi] * wy
                 scratch.acc_a[dx] = scratch.acc_a[dx] + scratch.tmp_a[mi] * wy
-                scratch.acc_w[dx] = scratch.acc_w[dx] + scratch.tmp_w[mi] * wy
             }
         }
         for dx in 0..dw {
-            let sum_w = scratch.acc_w[dx]
             let sum_a = scratch.acc_a[dx]
-            if sum_w <= 0.0 || sum_a < sum_w * 0.5 {
+            if sum_a < 0.5f32 {
                 out.push(TRANSPARENT_PX)
             } else {
-                out.push(pack_rgb(Rgb {
-                    r: clamp_u8_f64(scratch.acc_r[dx] / sum_a),
-                    g: clamp_u8_f64(scratch.acc_g[dx] / sum_a),
-                    b: clamp_u8_f64(scratch.acc_b[dx] / sum_a),
-                }))
+                let inv_a = 1.0f32 / sum_a
+                let r = clamp_u8_f32(scratch.acc_r[dx] * inv_a).to_u32()
+                let g = clamp_u8_f32(scratch.acc_g[dx] * inv_a).to_u32()
+                let b = clamp_u8_f32(scratch.acc_b[dx] * inv_a).to_u32()
+                out.push(0xFF000000u32 | (r << 16) | (g << 8) | b)
             }
         }
     }
     out
 }
 
+@overflow(wrap)
 priv fn resample_rgba_sample(src: [u32], sw: u64, sh: u64, dw: u64, dh: u64) -> Vec<u32> {
     let out: Vec<u32> = Vec.with_capacity<u32>(dw * dh)
     for dy in 0..dh {
