@@ -2,7 +2,7 @@
 
 A from-scratch rewrite of [gifsicle](https://www.lcdf.org/gifsicle/) in [Blood](https://blood-lang.org), the systems programming language.
 
-> **Status: v1 implemented.** `bgifsicle` now includes a pure-Blood GIF87a/GIF89a codec, LZW encoder/decoder, `gifsicle`-compatible CLI for inspection and lossless metadata/frame editing, unit tests, and a differential test harness against `gifsicle 1.96`.
+> **Status: v1 implemented.** `bgifsicle` includes a pure-Blood GIF87a/GIF89a codec, LZW encoder/decoder, `gifsicle`-compatible CLI for inspection and lossless metadata/frame editing, unit tests, differential tests, and a CI perf regression gate against `gifsicle 1.96`.
 
 ## Why
 
@@ -87,10 +87,11 @@ blood build           # build the bgifsicle binary
 blood build --release # build an optimized release binary
 ```
 
-Run differential checks against `gifsicle 1.96` on the fixtures in [`tests/fixtures/`](tests/fixtures/README.md):
+Run differential checks against `gifsicle 1.96` on the fixtures in [`tests/fixtures/`](tests/fixtures/README.md) and the deterministic perf regression gate (CI enforces `--stat min --min-ratio 0.80` on `--release --opt 3`):
 
 ```sh
 ./tests/diff_test.sh
+python3 tests/perf_bench.py --stat min --min-ratio 0.80
 ```
 
 ## Performance vs `gifsicle 1.96`
@@ -137,9 +138,10 @@ Key fast paths behind these numbers:
 | Binary | Size |
 | --- | ---: |
 | `/usr/bin/gifsicle` 1.96 | 215,648 B |
+| `bgifsicle` (`blood build --release --opt z`) | 567,952 B (2.63×) |
 | `bgifsicle` (`BLOOD_CPU=native blood build --release --opt 3`) | 936,264 B (4.34×) |
 
-Measured on Linux x86_64. CI also reports the `--opt z` release binary size on every push/PR without enforcing a hard cap while features are being added.
+Measured on Linux x86_64 (`--opt z` from CI, `--opt 3` locally).
 
 ## Repository layout
 
@@ -151,14 +153,16 @@ Measured on Linux x86_64. CI also reports the `--opt z` release binary size on e
 | `gif/lzw.blood` | Pure-Blood LSB-first LZW decoder and encoder |
 | `gif/decode.blood` | GIF87a/GIF89a block parser (`decode_gif`, `decode_gif_info`) and `deinterlace` helper |
 | `gif/encode.blood` | GIF87a/GIF89a writer with raw LZW passthrough |
-| `gif/optimize.blood` | RGBA & indexed-fast-path compositor, unoptimizer (`-U`), and lossless optimizer (`-O1`..`-O3`) |
-| `gif/quantize.blood` | Color quantization (`median-cut`, `diversity`, `blend-diversity`), Floyd-Steinberg dithering, and lossy encoding |
-| `gif/transform.blood` | Geometry transforms (`crop`, `crop-transparency`, `flip`, `rotate`, `resize`, `scale`) |
+| `gif/optimize.blood` | Compositor, unoptimizer (`-U`), and lossless optimizer (`-O1`..`-O3`) with GCT/LCT nodisp & `disposal=2`/`3` fast paths |
+| `gif/quantize.blood` | Color quantization (`median-cut` with counting sort, `diversity`, `blend-diversity`), LCT/GCT LUT remap, dithering, and lossy encoding |
+| `gif/transform.blood` | Geometry transforms (`crop`, `crop-transparency`, `flip`, `rotate`, `resize`, `scale`) with sub-rect fast paths |
 | `cli/args.blood` | `gifsicle`-compatible flag, combined short flag, `#spec`/`#name`, and frame-action parser |
 | `cli/ops.blood` | Frame selection (`#name`), merging (GCT→LCT promotion), metadata edits, and frame-change actions |
 | `cli/info.blood` | `--info` formatter matching `gifsicle 1.96` |
 | `tests/diff_test.sh` | Differential test script against `/usr/bin/gifsicle` |
+| `tests/perf_bench.py` | Deterministic paired perf regression benchmark against `/usr/bin/gifsicle` (run in CI) |
 | `tests/fixtures/` | Committed deterministic `.gif` fixtures for differential tests |
+| `.github/workflows/ci.yml` | CI workflow (`check`, `test`, dead-code lint, `--opt z` size, `diff_test.sh`, `perf_bench.py`) |
 
 ## License
 
