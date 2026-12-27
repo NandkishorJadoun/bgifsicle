@@ -954,6 +954,202 @@ priv fn try_transform_subrects_direct(gif: GifFile, spec: TransformSpec) -> Opti
     })
 }
 
+/// Fast path for pure resize operations: resizes each frame's own sub-rectangle
+/// independently and maps back to its existing active color table (GCT or LCT),
+/// avoiding full-screen canvas expansion and per-frame re-quantization.
+@overflow(wrap)
+priv fn try_resize_subrects_direct(
+    gif: GifFile,
+    spec: TransformSpec,
+    dither: bool,
+) -> Option<GifFile> fails { GifError } {
+    let sw = gif.screen.width.to_u64()
+    let sh = gif.screen.height.to_u64()
+    if sw == 0u64 || sh == 0u64 {
+        return .None
+    }
+    // Check every frame has an active color table
+    for f in gif.frames {
+        let has_ct = match f.local_color_table {
+            .Some(c) => c.len() > 0u64 && c.len() <= 256u64,
+            .None => match gif.screen.global_color_table {
+                .Some(g) => g.len() > 0u64 && g.len() <= 256u64,
+                .None => false,
+            },
+        }
+        if !has_ct {
+            return .None
+        }
+    }
+    let (dst_w, dst_h) = resolve_resize_dims(sw, sh, spec.resize)?
+    if dst_w > 65535u64 || dst_h > 65535u64 {
+        fail .InvalidResize
+    }
+    if dst_w == sw && dst_h == sh {
+        return .Some(build_result_gif(gif, move clone_color_table_opt(gif.screen.global_color_table), move clone_frames(gif.frames.view_of())))
+    }
+
+    let r_method = spec.resize_method
+    let use_sep_box = r_method == .Box || (r_method == .Mix && dst_w < sw && dst_h < sh)
+    let use_sep_kern = r_method != .Sample && r_method != .Mix && r_method != .Box
+    let full_xw: Option<AxisWeights> = if use_sep_box {
+        .Some(build_box_axis_weights(sw, dst_w))
+    } else if use_sep_kern {
+        .Some(build_kernel_axis_weights(sw, dst_w, r_method))
+    } else {
+        .None
+    }
+    let full_yw: Option<AxisWeights> = if use_sep_box {
+        .Some(build_box_axis_weights(sh, dst_h))
+    } else if use_sep_kern {
+        .Some(build_kernel_axis_weights(sh, dst_h, r_method))
+    } else {
+        .None
+    }
+
+    let dec_scratch = LzwDecodeScratch.new()
+    let enc_scratch = LzwEncodeScratch.new()
+    let rscratch = ResampleScratch.new()
+    let dec_out: Vec<u8> = []
+    let rgba_buf: Vec<u32> = []
+    let out_frames: Vec<Frame> = Vec.with_capacity<Frame>(gif.frames.len())
+
+    let gct_lut: Option<PaletteLut> = match gif.screen.global_color_table {
+        .Some(g) => if g.len() > 0u64 && g.len() <= 256u64 { .Some(PaletteLut.from_colors(g.colors.view_of())) } else { .None },
+        .None => .None,
+    }
+    let gct_cache = RgbCache.new()
+    let lct_cache = RgbCache.new()
+
+    for frame in gif.frames {
+        let gce = gce_or_default(frame.gce, 0u8)
+        let fl = frame.left.to_u64()
+        let ft = frame.top.to_u64()
+        let fw = frame.width.to_u64()
+        let fh = frame.height.to_u64()
+        let total = fw * fh
+        if total == 0u64 {
+            out_frames.push(clone_frame(frame))
+            continue
+        }
+
+        // Compute scaled destination sub-rect proportionally
+        let nl_raw = (fl * dst_w + sw / 2u64) / sw
+        let nt_raw = (ft * dst_h + sh / 2u64) / sh
+        let nl = if nl_raw >= dst_w { dst_w - 1u64 } else { nl_raw }
+        let nt = if nt_raw >= dst_h { dst_h - 1u64 } else { nt_raw }
+        let nx2_raw = ((fl + fw) * dst_w + sw / 2u64) / sw
+        let ny2_raw = ((ft + fh) * dst_h + sh / 2u64) / sh
+        let nx2_c = if nx2_raw > dst_w { dst_w } else { nx2_raw }
+        let ny2_c = if ny2_raw > dst_h { dst_h } else { ny2_raw }
+        let nw = if nx2_c > nl { nx2_c - nl } else { 1u64 }
+        let nh = if ny2_c > nt { ny2_c - nt } else { 1u64 }
+
+        let inter = decode_frame_into(frame, mut dec_scratch, mut dec_out)?
+        let raw_idx: [u8] = if frame.interlaced { inter.view_of() } else { dec_out.view_of()[0..total] }
+
+        let ct_opt: Option<ColorTable> = active_color_table(frame, gif.screen.global_color_table)
+        let .Some(ct) = ct_opt else { return .None }
+        let cols = ct.colors.view_of()
+        let ct_len = cols.len()
+        let ti_u16: u16 = match gce.transparent_index { .Some(t) => t.to_u16(), .None => 0xFFFFu16 }
+
+        rgba_buf.clear()
+        rgba_buf.reserve(total)
+        for p in 0..total {
+            let b = raw_idx[p]
+            if b.to_u16() == ti_u16 {
+                rgba_buf.push(TRANSPARENT_PX)
+            } else {
+                let bu = b.to_u64()
+                rgba_buf.push(if bu < ct_len { pack_rgb(cols[bu]) } else { 0xFF000000u32 })
+            }
+        }
+
+        let resized: Vec<u32> = if nw == fw && nh == fh {
+            clone_u32_vec(rgba_buf.view_of())
+        } else if r_method == .Sample {
+            resample_rgba_sample(rgba_buf.view_of(), fw, fh, nw, nh)
+        } else if use_sep_box || (r_method == .Box) || (r_method == .Mix && nw < fw && nh < fh) {
+            let xw = if fw == sw && nw == dst_w {
+                match full_xw { .Some(w) => w, .None => build_box_axis_weights(fw, nw) }
+            } else {
+                build_box_axis_weights(fw, nw)
+            }
+            let yw = if fh == sh && nh == dst_h {
+                match full_yw { .Some(w) => w, .None => build_box_axis_weights(fh, nh) }
+            } else {
+                build_box_axis_weights(fh, nh)
+            }
+            apply_separable_resample(rgba_buf.view_of(), fw, fh, nw, nh, xw, yw, mut rscratch)
+        } else if r_method == .Mix {
+            resample_rgba(rgba_buf.view_of(), fw, fh, nw, nh, false)
+        } else {
+            let xw = if fw == sw && nw == dst_w {
+                match full_xw { .Some(w) => w, .None => build_kernel_axis_weights(fw, nw, r_method) }
+            } else {
+                build_kernel_axis_weights(fw, nw, r_method)
+            }
+            let yw = if fh == sh && nh == dst_h {
+                match full_yw { .Some(w) => w, .None => build_kernel_axis_weights(fh, nh, r_method) }
+            } else {
+                build_kernel_axis_weights(fh, nh, r_method)
+            }
+            apply_separable_resample(rgba_buf.view_of(), fw, fh, nw, nh, xw, yw, mut rscratch)
+        }
+
+        let mapped: Vec<u8> = match frame.local_color_table {
+            .Some(_) => {
+                let lut = PaletteLut.from_colors_skip(cols, gce.transparent_index)
+                lct_cache.clear()
+                map_and_dither_reuse(resized.view_of(), nw, nh, cols, dither, gce.transparent_index, lut, mut lct_cache)
+            },
+            .None => {
+                if gce.transparent_index.is_none() {
+                    match gct_lut {
+                        .Some(glut) => map_and_dither_reuse(resized.view_of(), nw, nh, cols, dither, .None, glut, mut gct_cache),
+                        .None => map_and_dither(resized.view_of(), nw, nh, ct, dither, .None),
+                    }
+                } else {
+                    let lut = PaletteLut.from_colors_skip(cols, gce.transparent_index)
+                    let c = RgbCache.new()
+                    map_and_dither_reuse(resized.view_of(), nw, nh, cols, dither, gce.transparent_index, lut, mut c)
+                }
+            },
+        }
+        let min_cs = min_code_size_for_colors(ct_len)
+        let raw_sub = lzw_encode_sub_blocks_reuse(min_cs, mapped.view_of(), mut enc_scratch)?
+        out_frames.push(make_frame(
+            nl.to_u16(), nt.to_u16(), nw.to_u16(), nh.to_u16(),
+            false, frame.sorted,
+            move clone_color_table_opt(frame.local_color_table),
+            frame.gce,
+            frame.leading_extensions.view_of(),
+            min_cs, move raw_sub,
+        ))
+    }
+
+    let res = GifFile {
+        version: gif.version,
+        screen: ScreenDescriptor {
+            width: dst_w.to_u16(),
+            height: dst_h.to_u16(),
+            color_resolution: gif.screen.color_resolution,
+            sorted: gif.screen.sorted,
+            bg_color_index: gif.screen.bg_color_index,
+            pixel_aspect_ratio: gif.screen.pixel_aspect_ratio,
+            global_color_table: clone_color_table_opt(gif.screen.global_color_table),
+        },
+        loop_count: gif.loop_count,
+        frames: out_frames,
+        trailing_extensions: clone_extensions(gif.trailing_extensions.view_of()),
+    }
+    if res.screen.global_color_table.is_none() {
+        promote_shared_lct_to_gct(mut res)
+    }
+    .Some(res)
+}
+
 /// Applies crop, crop-transparency, flip, rotate, and resize/scale to `gif`.
 pub fn apply_transforms(
     gif: GifFile,
@@ -973,6 +1169,13 @@ pub fn apply_transforms(
     // Direct sub-rect u8 fast path for crop / flip / rotate (no canvas compositing!)
     if !has_resize && !spec.crop_transparency && spec.resize_colors.is_none() {
         if try_transform_subrects_direct(gif, spec)? is .Some(fast_res) {
+            return fast_res
+        }
+    }
+    // Direct sub-rect fast path for pure resize (no full-screen expansion or re-quantization!)
+    if has_resize && spec.crop.is_none() && !spec.crop_transparency && !spec.flip_h && !spec.flip_v
+        && spec.rotate_deg == 0u16 && spec.resize_colors.is_none() {
+        if try_resize_subrects_direct(gif, spec, dither)? is .Some(fast_res) {
             return fast_res
         }
     }
