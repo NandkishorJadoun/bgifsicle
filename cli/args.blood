@@ -111,7 +111,13 @@ pub struct Options {
     pub use_colormap: Option<str>
     pub use_exact_colormap: bool
     pub change_colors: Vec<(ColorSpec, ColorSpec)>
+    pub transform_colormap: Option<str>
     pub lossy: Option<u64>
+    pub no_warnings: bool
+    pub ignore_errors: bool
+    pub careful: bool
+    pub multifile: bool
+    pub threads: u64
     pub inputs: Vec<InputSpec>
     pub actions: Vec<FrameAction>
 }
@@ -146,7 +152,13 @@ pub fn Options.default() -> Options {
         use_colormap: .None,
         use_exact_colormap: false,
         change_colors: [],
+        transform_colormap: .None,
         lossy: .None,
+        no_warnings: false,
+        ignore_errors: true,
+        careful: false,
+        multifile: false,
+        threads: 1u64,
         inputs: [],
         actions: [],
     }
@@ -746,6 +758,8 @@ priv fn apply_value_opt(
         opts.use_exact_colormap = true
     } else if key == 0x0Eu8 { // gamma
         opts.gamma = if val == "srgb" { 2.2 } else { parse_pos_f64(val, "invalid gamma: ")? }
+    } else if key == 0x0Fu8 { // transform-colormap
+        opts.transform_colormap = .Some(val)
     }
 }
 
@@ -783,6 +797,7 @@ priv fn long_value_key(name: str) -> u8 {
     else if name == "use-colormap" { 0x0Cu8 }
     else if name == "use-exact-colormap" { 0x0Du8 }
     else if name == "gamma" { 0x0Eu8 }
+    else if name == "transform-colormap" { 0x0Fu8 }
     else { 0u8 }
 }
 
@@ -837,6 +852,14 @@ priv fn parse_long_flag(
         opts.lossy = match val_opt {
             .Some(v) => parse_lossy_val(v)?,
             .None => .Some(20u64),
+        }
+    } else if name == "threads" {
+        opts.threads = match val_opt {
+            .Some(v) => {
+                let n = parse_bounded_u64(v, 1024u64, "threads")?
+                if n == 0u64 { 1u64 } else { n }
+            },
+            .None => 1u64,
         }
     } else if name == "change-color" && val_opt.is_none() {
         if i + 2 >= args.len() {
@@ -940,6 +963,73 @@ priv fn parse_long_flag(
     } else if name == "no-transparent" {
         edits.set_transparent = true
         edits.transparent = .None
+    } else if name == "no-warnings" {
+        opts.no_warnings = true
+    } else if name == "warnings" {
+        opts.no_warnings = false
+    } else if name == "no-ignore-errors" {
+        opts.ignore_errors = false
+    } else if name == "ignore-errors" {
+        opts.ignore_errors = true
+    } else if name == "careful" {
+        opts.careful = true
+    } else if name == "no-careful" {
+        opts.careful = false
+    } else if name == "multifile" || name == "nextfile" {
+        opts.multifile = true
+    } else if name == "no-delay" || name == "same-delay" {
+        edits.delay_cs = .None
+    } else if name == "no-disposal" || name == "same-disposal" {
+        edits.disposal = .None
+    } else if name == "no-position" || name == "same-position" {
+        edits.position_x = .None
+        edits.position_y = .None
+    } else if name == "same-transparent" {
+        edits.set_transparent = false
+        edits.transparent = .None
+    } else if name == "same-interlace" {
+        edits.interlace = .None
+    } else if name == "same-background" {
+        opts.set_background = false
+        opts.background = .None
+    } else if name == "no-logical-screen" || name == "same-logical-screen" {
+        opts.screen_w = .None
+        opts.screen_h = .None
+    } else if name == "same-loopcount" {
+        opts.set_loop = false
+        opts.loop_count = .None
+    } else if name == "same-comments" {
+        edits.clear_comments = false
+        pending_comments = []
+    } else if name == "same-names" {
+        edits.clear_names = false
+        pending_name = .None
+    } else if name == "same-extensions" {
+        edits.clear_extensions = false
+        pending_extensions = []
+    } else if name == "no-colors" {
+        opts.colors = .None
+    } else if name == "no-lossy" {
+        opts.lossy = .None
+    } else if name == "no-resize" {
+        opts.transform.resize = .None
+    } else if name == "no-flip-horizontal" {
+        opts.transform.flip_h = false
+    } else if name == "no-flip-vertical" {
+        opts.transform.flip_v = false
+    } else if name == "no-crop" {
+        opts.transform.crop = .None
+    } else if name == "no-crop-transparency" {
+        opts.transform.crop_transparency = false
+    } else if name == "no-use-colormap" {
+        opts.use_colormap = .None
+        opts.use_exact_colormap = false
+    } else if name == "no-change-color" {
+        opts.change_colors = []
+    } else if name == "no-gamma" {
+        opts.gamma = 2.2
+    } else if name == "no-transform-colormap" {
+        opts.transform_colormap = .None
     } else {
         fail cli_err("unknown option: ", arg)
     }
@@ -985,6 +1075,7 @@ pub fn parse_args(args: [str]) -> Options fails { CliError } {
                 if ch == 0x68u8 { opts.show_help = true; continue(j + 1) }
                 else if ch == 0x49u8 { opts.info_count = opts.info_count + 1; continue(j + 1) }
                 else if ch == 0x56u8 { opts.verbose = true; continue(j + 1) }
+                else if ch == 0x77u8 { opts.no_warnings = true; continue(j + 1) }
                 else if ch == 0x6Du8 { set_mode(mut opts, .Merge)?; continue(j + 1) }
                 else if ch == 0x62u8 { set_mode(mut opts, .Batch)?; continue(j + 1) }
                 else if ch == 0x65u8 { set_mode(mut opts, .Explode)?; continue(j + 1) }
@@ -1005,6 +1096,14 @@ pub fn parse_args(args: [str]) -> Options fails { CliError } {
                         parse_loopcount_val(arg[(j + 1)..arg.len()])?
                     } else {
                         .Forever
+                    }
+                    break i + 1
+                } else if ch == 0x6Au8 { // 'j'
+                    opts.threads = if j + 1 < arg.len() {
+                        let n = parse_bounded_u64(arg[(j + 1)..arg.len()], 1024u64, "threads")?
+                        if n == 0u64 { 1u64 } else { n }
+                    } else {
+                        1u64
                     }
                     break i + 1
                 } else if ch == 0x6Fu8 || ch == 0x64u8 || ch == 0x44u8 || ch == 0x70u8

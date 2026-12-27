@@ -88,8 +88,32 @@ pub fn decode_gif_info(data: [u8]) -> GifFile fails { GifError } {
     decode_gif_inner(data, true)?
 }
 
+/// Parses one or more concatenated GIF87a/GIF89a streams from `data`.
+pub fn decode_gif_all(data: [u8], skip_images: bool) -> Vec<GifFile> fails { GifError } {
+    let r = std.bytes.Reader.new(data)
+    let out: Vec<GifFile> = []
+    loop {
+        if r.pos() >= data.len() {
+            break
+        }
+        let g = decode_gif_from_reader(data, mut r, skip_images)?
+        out.push(g)
+        if out.len() >= 1 && r.pos() < data.len() && data[r.pos()] != 0x47u8 {
+            break
+        }
+    }
+    if out.is_empty() {
+        fail .UnexpectedEof
+    }
+    out
+}
+
 priv fn decode_gif_inner(data: [u8], skip_images: bool) -> GifFile fails { GifError } {
     let r = std.bytes.Reader.new(data)
+    decode_gif_from_reader(data, mut r, skip_images)?
+}
+
+priv fn decode_gif_from_reader(data: [u8], mut r: std.bytes.Reader, skip_images: bool) -> GifFile fails { GifError } {
     let header = read_exact(mut r, 6)?
     let version: GifVersion = if header == b"GIF87a" {
         .V87a
