@@ -572,14 +572,21 @@ priv fn reduce_gif_colors_indexed(gif: GifFile, target_colors: u64, method: Colo
         for i in 0..ct_len {
             counts_by_idx[i] = 0u64
         }
-        for p in 0..total {
-            let b = idx[p]
-            if b.to_u16() == ti_u16 {
-                any_trans = true
-            } else {
-                let bu = b.to_u64()
-                if bu < ct_len {
-                    counts_by_idx[bu] = counts_by_idx[bu] + 1u64
+        if gce.transparent_index.is_none() && ct_len == 256u64 {
+            for p in 0..total {
+                let bu = idx[p].to_u64()
+                counts_by_idx[bu] = counts_by_idx[bu] + 1u64
+            }
+        } else {
+            for p in 0..total {
+                let b = idx[p]
+                if b.to_u16() == ti_u16 {
+                    any_trans = true
+                } else {
+                    let bu = b.to_u64()
+                    if bu < ct_len {
+                        counts_by_idx[bu] = counts_by_idx[bu] + 1u64
+                    }
                 }
             }
         }
@@ -659,20 +666,30 @@ priv fn reduce_gif_colors_indexed(gif: GifFile, target_colors: u64, method: Colo
         }
         let ct_len = remap_slice.len()
         let f_has_trans = false
-        mapped.clear()
-        mapped.reserve(total)
-        for p in 0..total {
-            let b = idx[p]
-            if b.to_u16() == ti_u16 {
-                f_has_trans = true
-                mapped.push(ti_out_u8)
-            } else {
-                let bu = b.to_u64()
-                mapped.push(if bu < ct_len { remap_slice[bu] } else { 0u8 })
+        if gce.transparent_index.is_none() && ct_len == 256u64 {
+            if mapped.len() < total {
+                mapped = Vec.filled<u8>(total, 0u8)
+            }
+            for p in 0..total {
+                mapped[p] = remap_slice[idx[p].to_u64()]
+            }
+        } else {
+            if mapped.len() < total {
+                mapped = Vec.filled<u8>(total, 0u8)
+            }
+            for p in 0..total {
+                let b = idx[p]
+                if b.to_u16() == ti_u16 {
+                    f_has_trans = true
+                    mapped[p] = ti_out_u8
+                } else {
+                    let bu = b.to_u64()
+                    mapped[p] = if bu < ct_len { remap_slice[bu] } else { 0u8 }
+                }
             }
         }
         let ti_opt: Option<u8> = if f_has_trans { trans_idx } else { .None }
-        let raw_sub = lzw_encode_sub_blocks_reuse(min_cs, mapped.view_of(), mut enc_scratch)?
+        let raw_sub = lzw_encode_sub_blocks_reuse(min_cs, mapped.view_of()[0..total], mut enc_scratch)?
         out_frames.push(make_frame(
             frame.left, frame.top, frame.width, frame.height, false, false,
             .None,
@@ -797,7 +814,10 @@ priv fn nearest_rgb_cached(
 ) -> u64 {
     let slot: u64 = ((packed * 2654435761u32) >> 20).to_u64() & 4095u64
     if cache.keys[slot] == packed {
-        return cache.vals[slot].to_u64()
+        let hit = cache.vals[slot]
+        if !(skip_idx.is_some() && hit == (skip_idx ?? 0u8)) {
+            return hit.to_u64()
+        }
     }
     let res = nearest_rgb(cols, r, g, b, skip_idx)
     cache.keys[slot] = packed
@@ -818,7 +838,10 @@ priv fn nearest_rgb_gamma_cached(
 ) -> u64 {
     let slot: u64 = ((packed * 2654435761u32) >> 20).to_u64() & 4095u64
     if cache.keys[slot] == packed {
-        return cache.vals[slot].to_u64()
+        let hit = cache.vals[slot]
+        if !(skip_idx.is_some() && hit == (skip_idx ?? 0u8)) {
+            return hit.to_u64()
+        }
     }
     let res = nearest_rgb_gamma(cols, r, g, b, skip_idx, glut)
     cache.keys[slot] = packed

@@ -1187,8 +1187,9 @@ priv fn try_self_masked_lct(
     let fclen = fct.len()
     let fcols = fct.colors.view_of()
     let used_self: Vec<bool> = Vec.filled<bool>(fclen, false)
-    let self_buf: Vec<u8> = Vec.with_capacity<u8>(fw * fh)
-    let mask_pos: Vec<u32> = Vec.with_capacity<u32>(fw * fh)
+    let used_count: u64 = 0u64
+    let self_buf: Vec<u8> = Vec.filled<u8>(fw * fh, 0u8)
+    let mask_pos: Vec<u32> = []
     let any_masked = false
     let pos_s: u32 = 0u32
     let trans_u16 = trans_sentinel(trans_idx)
@@ -1201,13 +1202,18 @@ priv fn try_self_masked_lct(
             let sidx = indices[srow + dx]
             let unchanged = sidx.to_u16() == trans_u16 || x >= sw || y >= sh || (sidx.to_u64() < fclen && pack_rgb(fcols[sidx.to_u64()]) == base_canvas[drow + x])
             if unchanged {
-                self_buf.push(0u8)
                 mask_pos.push(pos_s)
                 any_masked = true
             } else {
-                self_buf.push(sidx)
+                self_buf[pos_s.to_u64()] = sidx
                 let su = sidx.to_u64()
-                if su < fclen { used_self[su] = true }
+                if su < fclen && !used_self[su] {
+                    used_self[su] = true
+                    used_count = used_count + 1u64
+                    if used_count >= fclen {
+                        return .None
+                    }
+                }
             }
             pos_s = pos_s + 1u32
         }

@@ -1106,14 +1106,7 @@ priv fn try_resize_subrects_direct(
             },
             .None => {
                 match gct_lut {
-                    .Some(glut) => {
-                        if gce.transparent_index.is_some() {
-                            lct_cache.clear()
-                            map_and_dither_reuse(resized.view_of(), nw, nh, cols, dither, gce.transparent_index, glut, mut lct_cache)
-                        } else {
-                            map_and_dither_reuse(resized.view_of(), nw, nh, cols, dither, .None, glut, mut gct_cache)
-                        }
-                    },
+                    .Some(glut) => map_and_dither_reuse(resized.view_of(), nw, nh, cols, dither, gce.transparent_index, glut, mut gct_cache),
                     .None => map_and_dither(resized.view_of(), nw, nh, ct, dither, gce.transparent_index),
                 }
             },
