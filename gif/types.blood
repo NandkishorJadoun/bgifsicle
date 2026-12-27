@@ -122,6 +122,10 @@ pub enum GifError {
     InvalidBlock { label: u8 },
     InvalidLzwCodeSize { size: u8 },
     InvalidLzwData,
+    InvalidCrop,
+    InvalidResize,
+    InvalidColorCount,
+    NoColorTable,
 }
 
 pub fn GifError.message(e: GifError) -> str {
@@ -140,6 +144,10 @@ pub fn GifError.message(e: GifError) -> str {
             s
         },
         .InvalidLzwData => "corrupt LZW data",
+        .InvalidCrop => "invalid crop rectangle",
+        .InvalidResize => "invalid resize dimensions",
+        .InvalidColorCount => "color count must be in 2..=256",
+        .NoColorTable => "frame has no color table",
     }
 }
 

@@ -79,10 +79,13 @@ priv fn needs_gif89a(gif: GifFile) -> bool {
     false
 }
 
-/// Serializes a GifFile back to GIF87a/GIF89a bytes using raw LZW passthrough.
-pub fn encode_gif(gif: GifFile) -> Vec<u8> {
+/// Serializes a GifFile back to GIF87a/GIF89a bytes.
+/// When `careful` is true, emits an explicit Graphic Control Extension on every
+/// frame in multi-frame animations to avoid bugs in older GIF decoders.
+pub fn encode_gif_ex(gif: GifFile, careful: bool) -> Vec<u8> {
     let w = std.bytes.Writer.new()
-    w.push_bytes(if needs_gif89a(gif) { b"GIF89a" } else { b"GIF87a" })
+    let use_89a = careful || needs_gif89a(gif)
+    w.push_bytes(if use_89a { b"GIF89a" } else { b"GIF87a" })
 
     w.push_u16_le(gif.screen.width)
     w.push_u16_le(gif.screen.height)
@@ -104,12 +107,23 @@ pub fn encode_gif(gif: GifFile) -> Vec<u8> {
 
     write_netscape_loop(mut w, gif.loop_count)
 
+    let multi = gif.frames.len() > 1u64
     for frame in gif.frames {
         for ext in frame.leading_extensions {
             write_extension(mut w, ext)
         }
-        if frame.gce is .Some(gce) {
-            write_gce(mut w, gce)
+        match frame.gce {
+            .Some(gce) => write_gce(mut w, gce),
+            .None => {
+                if careful && multi {
+                    write_gce(mut w, GraphicControlExt {
+                        disposal: 0u8,
+                        user_input: false,
+                        transparent_index: .None,
+                        delay_cs: 0u16,
+                    })
+                }
+            },
         }
         w.push_u8(0x2Cu8)
         w.push_u16_le(frame.left)

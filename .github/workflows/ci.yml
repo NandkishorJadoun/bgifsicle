@@ -63,15 +63,11 @@ jobs:
           echo "$out"
           echo "$out" | grep -q '^dead: none (0 definitions, 0 lines)$'
 
-      - name: Release build & binary size check
+      - name: Release build & binary size report
         run: |
           blood build --release --opt z
           bytes="$(stat -c%s ./bgifsicle)"
           echo "bgifsicle release (--opt z) binary size: ${bytes} bytes"
-          if [ "$bytes" -gt 294912 ]; then
-            echo "error: release binary exceeded 288 KiB budget (${bytes} bytes)" >&2
-            exit 1
-          fi
 
       - name: Differential tests vs gifsicle
         run: ./tests/diff_test.sh

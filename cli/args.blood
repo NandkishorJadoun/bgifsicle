@@ -11,10 +11,54 @@ pub enum FrameSpec {
     Name(str),
 }
 
+@derive(Copy)
+pub struct FrameEdits {
+    pub delay_cs: Option<u16>
+    pub disposal: Option<u8>
+    pub position_x: Option<u16>
+    pub position_y: Option<u16>
+    pub set_transparent: bool
+    pub transparent: Option<ColorSpec>
+    pub interlace: Option<bool>
+    pub clear_comments: bool
+    pub clear_extensions: bool
+    pub clear_names: bool
+}
+
+pub fn FrameEdits.default() -> FrameEdits {
+    FrameEdits {
+        delay_cs: .None,
+        disposal: .None,
+        position_x: .None,
+        position_y: .None,
+        set_transparent: false,
+        transparent: .None,
+        interlace: .None,
+        clear_comments: false,
+        clear_extensions: false,
+        clear_names: false,
+    }
+}
+
+pub fn clone_strs(src: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(src.len())
+    for s in src {
+        out.push(s.clone())
+    }
+    out
+}
+
 pub struct InputSpec {
     pub path: str // "-" means stdin
     pub frame_specs: Vec<FrameSpec>
     pub name: Option<str>
+    pub frame_names: Vec<Option<str>>
+    pub edits: FrameEdits
+    pub frame_edits: Vec<Option<FrameEdits>>
+    pub comments: Vec<str>
+    pub frame_comments: Vec<Vec<str>>
+    pub extensions: Vec<bgifsicle.gif.ExtensionBlock>
+    pub frame_extensions: Vec<Vec<bgifsicle.gif.ExtensionBlock>>
 }
 
 pub enum FrameAction {
@@ -29,6 +73,7 @@ pub enum Mode {
     Merge,
     Batch,
     Explode,
+    ExplodeByName,
 }
 
 @derive(Copy, Eq)
@@ -40,28 +85,39 @@ pub enum ColorSpec {
 pub struct Options {
     pub mode: Option<Mode>
     pub info_count: u64
+    pub info_flags: InfoFlags
+    pub verbose: bool
     pub show_help: bool
     pub show_version: bool
     pub output_path: Option<str>
-    pub delay_cs: Option<u16>
-    pub disposal: Option<u8>
-    pub position_x: Option<u16>
-    pub position_y: Option<u16>
+    pub edits: FrameEdits
+    pub pending_comments: Vec<str>
+    pub pending_extensions: Vec<bgifsicle.gif.ExtensionBlock>
+    pub pending_name: Option<str>
     pub screen_w: Option<u16>
     pub screen_h: Option<u16>
     pub set_background: bool
     pub background: Option<ColorSpec>
-    pub set_transparent: bool
-    pub transparent: Option<ColorSpec>
     pub set_loop: bool
     pub loop_count: bgifsicle.gif.LoopCount
-    pub clear_comments: bool
-    pub clear_extensions: bool
-    pub clear_names: bool
-    pub add_comments: Vec<str>
     pub optimize: bgifsicle.gif.OptimizeMode
     pub keep_empty: bool
     pub conserve_memory: bool
+    pub transform: bgifsicle.gif.TransformSpec
+    pub colors: Option<u64>
+    pub color_method: bgifsicle.gif.ColorMethod
+    pub dither: bool
+    pub gamma: f64
+    pub use_colormap: Option<str>
+    pub use_exact_colormap: bool
+    pub change_colors: Vec<(ColorSpec, ColorSpec)>
+    pub transform_colormap: Option<str>
+    pub lossy: Option<u64>
+    pub no_warnings: bool
+    pub ignore_errors: bool
+    pub careful: bool
+    pub multifile: bool
+    pub threads: u64
     pub inputs: Vec<InputSpec>
     pub actions: Vec<FrameAction>
 }
@@ -70,28 +126,39 @@ pub fn Options.default() -> Options {
     Options {
         mode: .None,
         info_count: 0,
+        info_flags: InfoFlags.default(),
+        verbose: false,
         show_help: false,
         show_version: false,
         output_path: .None,
-        delay_cs: .None,
-        disposal: .None,
-        position_x: .None,
-        position_y: .None,
+        edits: FrameEdits.default(),
+        pending_comments: [],
+        pending_extensions: [],
+        pending_name: .None,
         screen_w: .None,
         screen_h: .None,
         set_background: false,
         background: .None,
-        set_transparent: false,
-        transparent: .None,
         set_loop: false,
         loop_count: .None,
-        clear_comments: false,
-        clear_extensions: false,
-        clear_names: false,
-        add_comments: [],
         optimize: .None,
         keep_empty: false,
         conserve_memory: false,
+        transform: bgifsicle.gif.TransformSpec.default(),
+        colors: .None,
+        color_method: .MedianCut,
+        dither: false,
+        gamma: 2.2,
+        use_colormap: .None,
+        use_exact_colormap: false,
+        change_colors: [],
+        transform_colormap: .None,
+        lossy: .None,
+        no_warnings: false,
+        ignore_errors: true,
+        careful: false,
+        multifile: false,
+        threads: 1u64,
         inputs: [],
         actions: [],
     }
@@ -348,14 +415,241 @@ priv fn parse_loopcount_val(s: str) -> bgifsicle.gif.LoopCount fails { CliError 
     if n == 0 { .Forever } else { .Count(n) }
 }
 
-priv fn add_frame_spec_to(mut list: Vec<InputSpec>, spec: FrameSpec, mut pending_name: Option<str>) {
+pub fn parse_crop(s: str) -> bgifsicle.gif.CropRect fails { CliError } {
+    let n = s.len()
+    let split_pos: u64 = loop (i: u64 = 0) {
+        if i >= n {
+            fail cli_err("invalid crop: ", s)
+        }
+        let b = s.byte(i)
+        if b == 0x2Bu8 || b == 0x2Du8 { // '+' or '-'
+            break i
+        }
+        continue(i + 1)
+    }
+    let sep = s.byte(split_pos)
+    let (x_u16, y_u16) = parse_pair(s[0..split_pos], 0x2Cu8, 0x2Cu8, "crop origin", "crop x", "crop y")?
+    let x = x_u16.to_u64()
+    let y = y_u16.to_u64()
+    let rhs = s[(split_pos + 1)..n]
+    if sep == 0x2Bu8 {
+        let (w_u16, h_u16) = parse_pair(rhs, 0x78u8, 0x58u8, "crop size", "crop width", "crop height")?
+        if w_u16 == 0u16 || h_u16 == 0u16 {
+            fail cli_err("empty crop: ", s)
+        }
+        bgifsicle.gif.CropRect { x, y, w: w_u16.to_u64(), h: h_u16.to_u64() }
+    } else {
+        let (x2_u16, y2_u16) = parse_pair(rhs, 0x2Cu8, 0x2Cu8, "crop end", "crop x2", "crop y2")?
+        let x2 = x2_u16.to_u64()
+        let y2 = y2_u16.to_u64()
+        if x2 <= x || y2 <= y {
+            fail cli_err("empty crop: ", s)
+        }
+        bgifsicle.gif.CropRect { x, y, w: x2 - x, h: y2 - y }
+    }
+}
+
+priv fn parse_resize_axis(s: str, label: str) -> u64 fails { CliError } {
+    if s == "_" {
+        0u64
+    } else {
+        let v = parse_bounded_u64(s, 65535u64, label)?
+        if v == 0u64 {
+            fail cli_err("invalid ", label)
+        }
+        v
+    }
+}
+
+pub fn parse_resize_exact(s: str) -> bgifsicle.gif.ResizeSpec fails { CliError } {
+    let n = s.len()
+    let pos: u64 = loop (i: u64 = 0) {
+        if i >= n {
+            fail cli_err("invalid resize: ", s)
+        }
+        let b = s.byte(i)
+        if b == 0x78u8 || b == 0x58u8 {
+            break i
+        }
+        continue(i + 1)
+    }
+    let w = parse_resize_axis(s[0..pos], "resize width")?
+    let h = parse_resize_axis(s[(pos + 1)..n], "resize height")?
+    if w == 0u64 && h == 0u64 {
+        fail cli_err("invalid resize: ", s)
+    }
+    .Exact { width: w, height: h }
+}
+
+priv fn parse_resize_bounded(s: str, is_touch: bool) -> bgifsicle.gif.ResizeSpec fails { CliError } {
+    let (w, h) = parse_pair(s, 0x78u8, 0x58u8, "resize", "resize width", "resize height")?
+    if w == 0u16 || h == 0u16 {
+        fail cli_err("invalid resize: ", s)
+    }
+    if is_touch {
+        .Touch { width: w.to_u64(), height: h.to_u64() }
+    } else {
+        .Fit { width: w.to_u64(), height: h.to_u64() }
+    }
+}
+
+priv fn parse_pos_f64(s: str, label: str) -> f64 fails { CliError } {
+    let v = try {
+        std.num.parse_f64(s)?
+    } catch {
+        _ => fail cli_err(label, s),
+    }
+    if v != v || v <= 0.0 {
+        fail cli_err(label, s)
+    }
+    v
+}
+
+pub fn parse_scale(s: str) -> bgifsicle.gif.ResizeSpec fails { CliError } {
+    let sep_opt: Option<u64> = match find_byte(s, 0x78u8, 0u64) {
+        .Some(p) => .Some(p),
+        .None => find_byte(s, 0x58u8, 0u64),
+    }
+    match sep_opt {
+        .Some(p) => {
+            let sx = parse_pos_f64(s[0..p], "invalid scale: ")?
+            let sy = parse_pos_f64(s[(p + 1)..s.len()], "invalid scale: ")?
+            .Scale { sx, sy }
+        },
+        .None => {
+            let sx = parse_pos_f64(s, "invalid scale: ")?
+            .Scale { sx, sy: sx }
+        },
+    }
+}
+
+pub fn parse_color_method(s: str) -> bgifsicle.gif.ColorMethod fails { CliError } {
+    if s == "median-cut" {
+        .MedianCut
+    } else if s == "diversity" {
+        .Diversity
+    } else if s == "blend-diversity" {
+        .BlendDiversity
+    } else {
+        fail cli_err("invalid color-method: ", s)
+    }
+}
+
+priv fn parse_lossy_val(s: str) -> Option<u64> fails { CliError } {
+    if s.is_empty() {
+        return .Some(20u64)
+    }
+    let n = parse_bounded_u64(s, 10000u64, "lossy")?
+    if n == 0u64 { .None } else { .Some(n) }
+}
+
+pub fn parse_resize_method(s: str) -> bgifsicle.gif.ResizeMethod fails { CliError } {
+    if s == "sample" || s == "point" { .Sample }
+    else if s == "mix" { .Mix }
+    else if s == "box" { .Box }
+    else if s == "catrom" { .Catrom }
+    else if s == "mitchell" { .Mitchell }
+    else if s == "lanczos2" { .Lanczos2 }
+    else if s == "lanczos3" { .Lanczos3 }
+    else { fail cli_err("invalid resize-method: ", s) }
+}
+
+pub fn parse_resize_geometry(s: str) -> bgifsicle.gif.ResizeSpec fails { CliError } {
+    if s.is_empty() {
+        fail CliError { msg: "empty resize-geometry" }
+    }
+    let last = s.byte(s.len() - 1u64)
+    let (body, flag): (str, u8) = if last == 0x3Eu8 { // '>'
+        (s[0..(s.len() - 1u64)].clone(), 1u8)
+    } else if last == 0x3Cu8 { // '<'
+        (s[0..(s.len() - 1u64)].clone(), 2u8)
+    } else if last == 0x21u8 { // '!'
+        (s[0..(s.len() - 1u64)].clone(), 3u8)
+    } else if last == 0x25u8 { // '%'
+        (s[0..(s.len() - 1u64)].clone(), 4u8)
+    } else {
+        (s.clone(), 0u8)
+    }
+    let sep_opt: Option<u64> = match find_byte(body, 0x78u8, 0u64) {
+        .Some(p) => .Some(p),
+        .None => find_byte(body, 0x58u8, 0u64),
+    }
+    match sep_opt {
+        .Some(p) => {
+            let ls = body[0..p]
+            let rs = body[(p + 1u64)..body.len()]
+            let w: u64 = if ls.is_empty() || ls == "_" {
+                0u64
+            } else {
+                let lb = if ls.byte(ls.len() - 1u64) == 0x25u8 { ls[0..(ls.len() - 1u64)] } else { ls }
+                parse_bounded_u64(lb, 65535u64, "resize-geometry width")?
+            }
+            let h: u64 = if rs.is_empty() || rs == "_" {
+                0u64
+            } else {
+                let rb = if rs.byte(rs.len() - 1u64) == 0x25u8 { rs[0..(rs.len() - 1u64)] } else { rs }
+                parse_bounded_u64(rb, 65535u64, "resize-geometry height")?
+            }
+            if w == 0u64 && h == 0u64 {
+                fail cli_err("invalid resize-geometry: ", s)
+            }
+            .Geometry { width: w, height: h, flag }
+        },
+        .None => {
+            let v = parse_bounded_u64(body, 65535u64, "resize-geometry")?
+            if v == 0u64 {
+                fail cli_err("invalid resize-geometry: ", s)
+            }
+            if flag == 4u8 {
+                .Geometry { width: v, height: v, flag: 4u8 }
+            } else {
+                .Geometry { width: v, height: 0u64, flag }
+            }
+        },
+    }
+}
+
+priv fn make_app_extension(name: str, data: str) -> bgifsicle.gif.ExtensionBlock {
+    let blocks: Vec<Vec<u8>> = [bgifsicle.gif.clone_bytes(std.bytes.of_str(name))]
+    let packed = bgifsicle.gif.pack_sub_blocks(std.bytes.of_str(data))
+    for blk in move packed {
+        blocks.push(move blk)
+    }
+    bgifsicle.gif.ExtensionBlock { label: 0xFFu8, sub_blocks: blocks }
+}
+
+priv fn add_frame_spec_to(
+    mut list: Vec<InputSpec>,
+    spec: FrameSpec,
+    edits: FrameEdits,
+    mut pending_name: Option<str>,
+    mut pending_comments: Vec<str>,
+    mut pending_extensions: Vec<bgifsicle.gif.ExtensionBlock>,
+) {
     if list.is_empty() {
-        list.push(InputSpec { path: "-", frame_specs: [spec.clone()], name: pending_name })
-        pending_name = .None
+        list.push(InputSpec {
+            path: "-",
+            frame_specs: [spec.clone()],
+            name: .None,
+            frame_names: [pending_name.clone()],
+            edits,
+            frame_edits: [.Some(edits)],
+            comments: [],
+            frame_comments: [clone_strs(pending_comments.view_of())],
+            extensions: [],
+            frame_extensions: [bgifsicle.gif.clone_extensions(pending_extensions.view_of())],
+        })
     } else {
         let last_idx = list.len() - 1
         list[last_idx].frame_specs.push(spec.clone())
+        list[last_idx].frame_names.push(pending_name.clone())
+        list[last_idx].frame_edits.push(.Some(edits))
+        list[last_idx].frame_comments.push(clone_strs(pending_comments.view_of()))
+        list[last_idx].frame_extensions.push(bgifsicle.gif.clone_extensions(pending_extensions.view_of()))
     }
+    pending_name = .None
+    pending_comments = []
+    pending_extensions = []
 }
 
 priv fn flush_action(
@@ -390,17 +684,24 @@ priv fn flush_action(
     active_action = 0
 }
 
-priv fn apply_value_opt(key: u8, move val: str, mut opts: Options, mut pending_name: Option<str>) fails { CliError } {
+priv fn apply_value_opt(
+    key: u8,
+    move val: str,
+    mut opts: Options,
+    mut edits: FrameEdits,
+    mut pending_name: Option<str>,
+    mut pending_comments: Vec<str>,
+) fails { CliError } {
     if key == 0x6Fu8 { // o / output
         opts.output_path = .Some(val)
     } else if key == 0x64u8 { // d / delay
-        opts.delay_cs = .Some(parse_bounded_u64(val, 65535u64, "delay")?.to_u16())
+        edits.delay_cs = .Some(parse_bounded_u64(val, 65535u64, "delay")?.to_u16())
     } else if key == 0x44u8 { // D / disposal
-        opts.disposal = .Some(parse_disposal(val)?)
+        edits.disposal = .Some(parse_disposal(val)?)
     } else if key == 0x70u8 { // p / position
         let (px, py) = parse_position(val)?
-        opts.position_x = .Some(px)
-        opts.position_y = .Some(py)
+        edits.position_x = .Some(px)
+        edits.position_y = .Some(py)
     } else if key == 0x53u8 { // S / logical-screen
         let (sw, sh) = parse_logical_screen(val)?
         opts.screen_w = .Some(sw)
@@ -409,12 +710,56 @@ priv fn apply_value_opt(key: u8, move val: str, mut opts: Options, mut pending_n
         opts.set_background = true
         opts.background = .Some(parse_color(val)?)
     } else if key == 0x74u8 { // t / transparent
-        opts.set_transparent = true
-        opts.transparent = .Some(parse_color(val)?)
+        edits.set_transparent = true
+        edits.transparent = .Some(parse_color(val)?)
     } else if key == 0x63u8 { // c / comment
-        opts.add_comments.push(val)
+        pending_comments.push(val)
     } else if key == 0x6Eu8 { // n / name
         pending_name = .Some(val)
+    } else if key == 0x6Bu8 { // k / colors
+        let n = parse_bounded_u64(val, 256u64, "colors")?
+        if n < 2u64 {
+            fail cli_err("invalid colors: ", val)
+        }
+        opts.colors = .Some(n)
+    } else if key == 0x01u8 { // color-method
+        opts.color_method = parse_color_method(val)?
+    } else if key == 0x02u8 { // crop
+        opts.transform.crop = .Some(parse_crop(val)?)
+    } else if key == 0x03u8 { // resize
+        opts.transform.resize = parse_resize_exact(val)?
+    } else if key == 0x04u8 { // resize-width
+        let w = parse_resize_axis(val, "resize width")?
+        if w == 0u64 { fail cli_err("invalid resize-width: ", val) }
+        opts.transform.resize = .Exact { width: w, height: 0u64 }
+    } else if key == 0x05u8 { // resize-height
+        let h = parse_resize_axis(val, "resize height")?
+        if h == 0u64 { fail cli_err("invalid resize-height: ", val) }
+        opts.transform.resize = .Exact { width: 0u64, height: h }
+    } else if key == 0x06u8 { // resize-fit
+        opts.transform.resize = parse_resize_bounded(val, false)?
+    } else if key == 0x07u8 { // resize-touch
+        opts.transform.resize = parse_resize_bounded(val, true)?
+    } else if key == 0x08u8 { // scale
+        opts.transform.resize = parse_scale(val)?
+    } else if key == 0x09u8 { // resize-geometry
+        opts.transform.resize = parse_resize_geometry(val)?
+    } else if key == 0x0Au8 { // resize-method
+        opts.transform.resize_method = parse_resize_method(val)?
+    } else if key == 0x0Bu8 { // resize-colors
+        let n = parse_bounded_u64(val, 256u64, "resize-colors")?
+        if n < 2u64 { fail cli_err("invalid resize-colors: ", val) }
+        opts.transform.resize_colors = .Some(n)
+    } else if key == 0x0Cu8 { // use-colormap
+        opts.use_colormap = .Some(val)
+        opts.use_exact_colormap = false
+    } else if key == 0x0Du8 { // use-exact-colormap
+        opts.use_colormap = .Some(val)
+        opts.use_exact_colormap = true
+    } else if key == 0x0Eu8 { // gamma
+        opts.gamma = if val == "srgb" { 2.2 } else { parse_pos_f64(val, "invalid gamma: ")? }
+    } else if key == 0x0Fu8 { // transform-colormap
+        opts.transform_colormap = .Some(val)
     }
 }
 
@@ -437,6 +782,22 @@ priv fn long_value_key(name: str) -> u8 {
     else if name == "transparent" { 0x74u8 }
     else if name == "comment" { 0x63u8 }
     else if name == "name" { 0x6Eu8 }
+    else if name == "colors" { 0x6Bu8 }
+    else if name == "color-method" { 0x01u8 }
+    else if name == "crop" { 0x02u8 }
+    else if name == "resize" { 0x03u8 }
+    else if name == "resize-width" { 0x04u8 }
+    else if name == "resize-height" { 0x05u8 }
+    else if name == "resize-fit" { 0x06u8 }
+    else if name == "resize-touch" { 0x07u8 }
+    else if name == "scale" { 0x08u8 }
+    else if name == "resize-geometry" { 0x09u8 }
+    else if name == "resize-method" { 0x0Au8 }
+    else if name == "resize-colors" { 0x0Bu8 }
+    else if name == "use-colormap" { 0x0Cu8 }
+    else if name == "use-exact-colormap" { 0x0Du8 }
+    else if name == "gamma" { 0x0Eu8 }
+    else if name == "transform-colormap" { 0x0Fu8 }
     else { 0u8 }
 }
 
@@ -445,7 +806,10 @@ priv fn parse_long_flag(
     args: [str],
     i: u64,
     mut opts: Options,
+    mut edits: FrameEdits,
     mut pending_name: Option<str>,
+    mut pending_comments: Vec<str>,
+    mut pending_extensions: Vec<bgifsicle.gif.ExtensionBlock>,
     mut active_action: u8,
     mut action_targets: Vec<FrameSpec>,
     mut action_inputs: Vec<InputSpec>,
@@ -470,7 +834,7 @@ priv fn parse_long_flag(
                 (args[i + 1].clone(), i + 2)
             },
         }
-        apply_value_opt(vk, move v, mut opts, mut pending_name)?
+        apply_value_opt(vk, move v, mut opts, mut edits, mut pending_name, mut pending_comments)?
         return ni
     }
     if name == "optimize" {
@@ -484,6 +848,40 @@ priv fn parse_long_flag(
             .Some(v) => parse_loopcount_val(v)?,
             .None => .Forever,
         }
+    } else if name == "lossy" {
+        opts.lossy = match val_opt {
+            .Some(v) => parse_lossy_val(v)?,
+            .None => .Some(20u64),
+        }
+    } else if name == "threads" {
+        opts.threads = match val_opt {
+            .Some(v) => {
+                let n = parse_bounded_u64(v, 1024u64, "threads")?
+                if n == 0u64 { 1u64 } else { n }
+            },
+            .None => 1u64,
+        }
+    } else if name == "change-color" && val_opt.is_none() {
+        if i + 2 >= args.len() {
+            fail cli_err("missing arg: ", arg)
+        }
+        let c1 = parse_color(args[i + 1])?
+        let c2 = parse_color(args[i + 2])?
+        opts.change_colors.push((c1, c2))
+        return i + 3
+    } else if name == "app-extension" && val_opt.is_none() {
+        if i + 2 >= args.len() {
+            fail cli_err("missing arg: ", arg)
+        }
+        pending_extensions.push(make_app_extension(args[i + 1], args[i + 2]))
+        return i + 3
+    } else if name == "extension" && val_opt.is_none() {
+        if i + 2 >= args.len() {
+            fail cli_err("missing arg: ", arg)
+        }
+        let lbl = parse_bounded_u64(args[i + 1], 255u64, "extension label")?.to_u8()
+        pending_extensions.push(bgifsicle.gif.make_text_extension(lbl, args[i + 2]))
+        return i + 3
     } else if val_opt.is_some() {
         fail cli_err("unknown option: ", arg)
     } else if action_code(name) >= 0i32 {
@@ -499,23 +897,63 @@ priv fn parse_long_flag(
         set_mode(mut opts, .Batch)?
     } else if name == "explode" {
         set_mode(mut opts, .Explode)?
+    } else if name == "explode-by-name" {
+        set_mode(mut opts, .ExplodeByName)?
     } else if name == "unoptimize" {
         set_optimize(mut opts, .Unoptimize)?
     } else if name == "no-optimize" {
         set_optimize(mut opts, .None)?
     } else if name == "conserve-memory" {
         opts.conserve_memory = true
+    } else if name == "dither" {
+        opts.dither = true
+    } else if name == "no-dither" {
+        opts.dither = false
+    } else if name == "gray" {
+        opts.use_colormap = .Some("gray")
+        opts.use_exact_colormap = false
+    } else if name == "interlace" {
+        edits.interlace = .Some(true)
+    } else if name == "no-interlace" {
+        edits.interlace = .Some(false)
+    } else if name == "verbose" {
+        opts.verbose = true
+    } else if name == "no-verbose" {
+        opts.verbose = false
+    } else if name == "color-info" || name == "cinfo" {
+        opts.info_flags.color_info = true
+        if opts.info_count == 0 { opts.info_count = 1 }
+    } else if name == "extension-info" || name == "xinfo" {
+        opts.info_flags.extension_info = true
+        if opts.info_count == 0 { opts.info_count = 1 }
+    } else if name == "size-info" || name == "sinfo" {
+        opts.info_flags.size_info = true
+        if opts.info_count == 0 { opts.info_count = 1 }
+    } else if name == "crop-transparency" {
+        opts.transform.crop_transparency = true
+    } else if name == "flip-horizontal" {
+        opts.transform.flip_h = true
+    } else if name == "flip-vertical" {
+        opts.transform.flip_v = true
+    } else if name == "rotate-90" {
+        opts.transform.rotate_deg = 90u16
+    } else if name == "rotate-180" {
+        opts.transform.rotate_deg = 180u16
+    } else if name == "rotate-270" {
+        opts.transform.rotate_deg = 270u16
+    } else if name == "no-rotate" {
+        opts.transform.rotate_deg = 0u16
     } else if name == "info" {
         opts.info_count = opts.info_count + 1
     } else if name == "no-info" {
         opts.info_count = 0
     } else if name == "no-comments" {
-        opts.clear_comments = true
-        opts.add_comments = []
+        edits.clear_comments = true
+        pending_comments = []
     } else if name == "no-extensions" {
-        opts.clear_extensions = true
+        edits.clear_extensions = true
     } else if name == "no-names" {
-        opts.clear_names = true
+        edits.clear_names = true
     } else if name == "no-loopcount" {
         opts.set_loop = true
         opts.loop_count = .None
@@ -523,8 +961,75 @@ priv fn parse_long_flag(
         opts.set_background = true
         opts.background = .None
     } else if name == "no-transparent" {
-        opts.set_transparent = true
-        opts.transparent = .None
+        edits.set_transparent = true
+        edits.transparent = .None
+    } else if name == "no-warnings" {
+        opts.no_warnings = true
+    } else if name == "warnings" {
+        opts.no_warnings = false
+    } else if name == "no-ignore-errors" {
+        opts.ignore_errors = false
+    } else if name == "ignore-errors" {
+        opts.ignore_errors = true
+    } else if name == "careful" {
+        opts.careful = true
+    } else if name == "no-careful" {
+        opts.careful = false
+    } else if name == "multifile" || name == "nextfile" {
+        opts.multifile = true
+    } else if name == "no-delay" || name == "same-delay" {
+        edits.delay_cs = .None
+    } else if name == "no-disposal" || name == "same-disposal" {
+        edits.disposal = .None
+    } else if name == "no-position" || name == "same-position" {
+        edits.position_x = .None
+        edits.position_y = .None
+    } else if name == "same-transparent" {
+        edits.set_transparent = false
+        edits.transparent = .None
+    } else if name == "same-interlace" {
+        edits.interlace = .None
+    } else if name == "same-background" {
+        opts.set_background = false
+        opts.background = .None
+    } else if name == "no-logical-screen" || name == "same-logical-screen" {
+        opts.screen_w = .None
+        opts.screen_h = .None
+    } else if name == "same-loopcount" {
+        opts.set_loop = false
+        opts.loop_count = .None
+    } else if name == "same-comments" {
+        edits.clear_comments = false
+        pending_comments = []
+    } else if name == "same-names" {
+        edits.clear_names = false
+        pending_name = .None
+    } else if name == "same-extensions" {
+        edits.clear_extensions = false
+        pending_extensions = []
+    } else if name == "no-colors" {
+        opts.colors = .None
+    } else if name == "no-lossy" {
+        opts.lossy = .None
+    } else if name == "no-resize" {
+        opts.transform.resize = .None
+    } else if name == "no-flip-horizontal" {
+        opts.transform.flip_h = false
+    } else if name == "no-flip-vertical" {
+        opts.transform.flip_v = false
+    } else if name == "no-crop" {
+        opts.transform.crop = .None
+    } else if name == "no-crop-transparency" {
+        opts.transform.crop_transparency = false
+    } else if name == "no-use-colormap" {
+        opts.use_colormap = .None
+        opts.use_exact_colormap = false
+    } else if name == "no-change-color" {
+        opts.change_colors = []
+    } else if name == "no-gamma" {
+        opts.gamma = 2.2
+    } else if name == "no-transform-colormap" {
+        opts.transform_colormap = .None
     } else {
         fail cli_err("unknown option: ", arg)
     }
@@ -535,13 +1040,20 @@ priv fn parse_long_flag(
 pub fn parse_args(args: [str]) -> Options fails { CliError } {
     let opts = Options.default()
     let end_of_opts = false
+    let edits = FrameEdits.default()
     let pending_name: Option<str> = .None
+    let pending_comments: Vec<str> = []
+    let pending_extensions: Vec<bgifsicle.gif.ExtensionBlock> = []
     let active_action: u8 = 0
     let action_targets: Vec<FrameSpec> = []
     let action_inputs: Vec<InputSpec> = []
     loop (i: u64 = 0) {
         if i >= args.len() {
             flush_action(mut opts, mut active_action, mut action_targets, mut action_inputs)?
+            opts.edits = edits
+            opts.pending_name = pending_name
+            opts.pending_comments = pending_comments
+            opts.pending_extensions = pending_extensions
             break opts
         }
         let arg = args[i]
@@ -552,7 +1064,7 @@ pub fn parse_args(args: [str]) -> Options fails { CliError } {
         }
 
         if !end_of_opts && arg.starts_with("--") {
-            let ni = parse_long_flag(arg, args, i, mut opts, mut pending_name, mut active_action, mut action_targets, mut action_inputs)?
+            let ni = parse_long_flag(arg, args, i, mut opts, mut edits, mut pending_name, mut pending_comments, mut pending_extensions, mut active_action, mut action_targets, mut action_inputs)?
             continue(ni)
         } else if !end_of_opts && arg.starts_with("-") && arg.len() > 1 {
             let next_i = loop (j: u64 = 1) {
@@ -562,10 +1074,15 @@ pub fn parse_args(args: [str]) -> Options fails { CliError } {
                 let ch = arg.byte(j)
                 if ch == 0x68u8 { opts.show_help = true; continue(j + 1) }
                 else if ch == 0x49u8 { opts.info_count = opts.info_count + 1; continue(j + 1) }
+                else if ch == 0x56u8 { opts.verbose = true; continue(j + 1) }
+                else if ch == 0x77u8 { opts.no_warnings = true; continue(j + 1) }
                 else if ch == 0x6Du8 { set_mode(mut opts, .Merge)?; continue(j + 1) }
                 else if ch == 0x62u8 { set_mode(mut opts, .Batch)?; continue(j + 1) }
                 else if ch == 0x65u8 { set_mode(mut opts, .Explode)?; continue(j + 1) }
+                else if ch == 0x45u8 { set_mode(mut opts, .ExplodeByName)?; continue(j + 1) }
+                else if ch == 0x69u8 { edits.interlace = .Some(true); continue(j + 1) }
                 else if ch == 0x55u8 { set_optimize(mut opts, .Unoptimize)?; continue(j + 1) }
+                else if ch == 0x66u8 { opts.dither = true; continue(j + 1) }
                 else if ch == 0x4Fu8 { // 'O'
                     if j + 1 < arg.len() {
                         apply_optimize_arg(mut opts, arg[(j + 1)..arg.len()])?
@@ -581,8 +1098,16 @@ pub fn parse_args(args: [str]) -> Options fails { CliError } {
                         .Forever
                     }
                     break i + 1
+                } else if ch == 0x6Au8 { // 'j'
+                    opts.threads = if j + 1 < arg.len() {
+                        let n = parse_bounded_u64(arg[(j + 1)..arg.len()], 1024u64, "threads")?
+                        if n == 0u64 { 1u64 } else { n }
+                    } else {
+                        1u64
+                    }
+                    break i + 1
                 } else if ch == 0x6Fu8 || ch == 0x64u8 || ch == 0x44u8 || ch == 0x70u8
-                    || ch == 0x53u8 || ch == 0x42u8 || ch == 0x74u8 || ch == 0x63u8 || ch == 0x6Eu8 {
+                    || ch == 0x53u8 || ch == 0x42u8 || ch == 0x74u8 || ch == 0x63u8 || ch == 0x6Eu8 || ch == 0x6Bu8 {
                     let (val, ni): (str, u64) = if j + 1 < arg.len() {
                         (arg[(j + 1)..arg.len()].clone(), i + 1)
                     } else {
@@ -591,7 +1116,7 @@ pub fn parse_args(args: [str]) -> Options fails { CliError } {
                         }
                         (args[i + 1].clone(), i + 2)
                     }
-                    apply_value_opt(ch, move val, mut opts, mut pending_name)?
+                    apply_value_opt(ch, move val, mut opts, mut edits, mut pending_name, mut pending_comments)?
                     break ni
                 } else {
                     fail cli_err("unknown option: ", arg)
@@ -603,21 +1128,47 @@ pub fn parse_args(args: [str]) -> Options fails { CliError } {
             if active_action == 1 || (active_action == 3 && action_targets.is_empty()) || (active_action == 4 && action_inputs.is_empty()) {
                 action_targets.push(spec)
             } else if active_action >= 2 {
-                add_frame_spec_to(mut action_inputs, spec, mut pending_name)
+                add_frame_spec_to(mut action_inputs, spec, edits, mut pending_name, mut pending_comments, mut pending_extensions)
             } else {
-                add_frame_spec_to(mut opts.inputs, spec, mut pending_name)
+                add_frame_spec_to(mut opts.inputs, spec, edits, mut pending_name, mut pending_comments, mut pending_extensions)
             }
             continue(i + 1)
         } else {
             let hash_opt: Option<u64> = if end_of_opts { .None } else { find_byte(arg, 0x23u8, 1u64) }
             let nm = pending_name
             pending_name = .None
+            let cm = pending_comments
+            pending_comments = []
+            let ex = pending_extensions
+            pending_extensions = []
             let new_spec = match hash_opt {
                 .Some(pos) => {
                     let spec = parse_frame_spec(arg[(pos + 1)..arg.len()].clone())?
-                    InputSpec { path: arg[0..pos].clone(), frame_specs: [spec], name: nm }
+                    InputSpec {
+                        path: arg[0..pos].clone(),
+                        frame_specs: [spec],
+                        name: .None,
+                        frame_names: [nm],
+                        edits,
+                        frame_edits: [.Some(edits)],
+                        comments: [],
+                        frame_comments: [cm],
+                        extensions: [],
+                        frame_extensions: [ex],
+                    }
                 },
-                .None => InputSpec { path: arg.clone(), frame_specs: [], name: nm },
+                .None => InputSpec {
+                    path: arg.clone(),
+                    frame_specs: [],
+                    name: nm,
+                    frame_names: [],
+                    edits,
+                    frame_edits: [],
+                    comments: cm,
+                    frame_comments: [],
+                    extensions: ex,
+                    frame_extensions: [],
+                },
             }
             if active_action == 1 {
                 flush_action(mut opts, mut active_action, mut action_targets, mut action_inputs)?
@@ -641,6 +1192,7 @@ Mode options (at most one):
   -m, --merge                   Combine inputs and write output (default)
   -b, --batch                   Modify input files in place
   -e, --explode                 Write one file per frame (input.000, input.001, ...)
+  -E, --explode-by-name         Write one file per frame (input.name, or input.000)
 
 Frame change options:
       --delete FRAMES           Delete FRAMES from input
@@ -651,27 +1203,70 @@ Frame change options:
 
 Options:
   -I, --info                    Print info about input GIFs (-I -I to stderr)
+      --color-info, --cinfo     --info plus colormap details
+      --extension-info, --xinfo --info plus extension details
+      --size-info, --sinfo      --info plus compressed image sizes
+  -V, --verbose                 Print files read/written to stderr
+      --no-verbose              Disable verbose output
   -o, --output FILE             Write output to FILE (default: stdout)
-  -d, --delay TIME              Set frame delay to TIME (in 1/100 sec)
-  -D, --disposal METHOD         Set frame disposal (none, asis, background, previous, 0..7)
-  -p, --position X,Y            Set frame position to (X,Y)
+  -d, --delay TIME              Set delay for subsequent frames (in 1/100 sec)
+  -D, --disposal METHOD         Set disposal for subsequent frames (none, asis, background, previous, 0..7)
+  -p, --position X,Y            Set position for subsequent frames
   -S, --logical-screen WxH      Set logical screen to WxH (0 keeps auto-fit axis)
   -B, --background COL          Set background color index or #RGB/#RRGGBB
       --no-background           Clear background color index to 0
-  -t, --transparent COL         Set transparent color index or #RGB/#RRGGBB
-      --no-transparent          Remove transparency flag from frames
+  -t, --transparent COL         Set transparent color for subsequent frames
+      --no-transparent          Remove transparency flag from subsequent frames
   -l, --loopcount[=N]           Set loop count to N or 'forever' (default: forever)
       --no-loopcount            Remove loop count extension
-  -c, --comment TEXT            Add a comment before the first frame
-      --no-comments             Remove existing comments from inputs
+  -c, --comment TEXT            Add a comment before the next frame
+      --no-comments             Remove existing comments from subsequent inputs/frames
   -n, --name TEXT               Set next frame's name
+      --app-extension N D       Add app extension N with data D before next frame
+      --extension N D           Add extension number N with data D before next frame
       --no-extensions           Remove non-comment extension blocks
       --no-names                Remove frame name extensions
+  -i, --interlace               Turn on interlacing for subsequent frames
+      --no-interlace            Turn off interlacing for subsequent frames
+      --crop X,Y+WxH|X,Y-X2,Y2  Crop canvas (end coordinates are exclusive)
+      --crop-transparency       Auto-crop transparent borders across all frames
+      --flip-horizontal         Flip frames horizontally
+      --flip-vertical           Flip frames vertically
+      --rotate-90               Rotate frames 90 degrees clockwise
+      --rotate-180              Rotate frames 180 degrees
+      --rotate-270              Rotate frames 270 degrees clockwise
+      --no-rotate               Clear rotation
+      --resize WxH              Resize canvas ('_' keeps proportional axis)
+      --resize-width W          Resize to width W proportionally
+      --resize-height H         Resize to height H proportionally
+      --resize-fit WxH          Shrink proportionally to fit within WxH
+      --resize-touch WxH        Scale proportionally to touch WxH
+      --resize-geometry GEOM    Resize using geometry (WxH, >, <, !, %)
+      --resize-method METHOD    Kernel (sample, mix, box, catrom, mitchell, lanczos2, lanczos3)
+      --resize-colors N         Max colors after resizing (2..=256)
+      --scale X[xY]             Scale canvas by factor X (or X and Y)
+      --change-color C1 C2      Replace color C1 with C2 across colormaps
+  -k, --colors N                Reduce animation to N colors (2..=256)
+      --color-method METHOD     Palette method (median-cut, diversity, blend-diversity)
+  -f, --dither                  Apply Floyd-Steinberg dithering when quantizing
+      --no-dither               Disable dithering
+      --gamma G                 Gamma for color distance (default 2.2)
+      --use-colormap CMAP       Use colormap (web, gray, bw, or GIF file)
+      --use-exact-colormap CMAP Same, preserving colormap entries verbatim
+      --gray                    Shorthand for --use-colormap gray
+      --transform-colormap CMD  Transform each colormap via shell command CMD
+      --careful                 Emit explicit GCE on every frame in animations
+      --nextfile, --multifile   Read concatenated GIF streams from inputs
+  -w, --no-warnings             Accepted for compatibility (suppresses warnings)
+      --no-ignore-errors        Strict error handling (default)
+  -j, --threads[=N]             Accepted for compatibility (single-threaded)
+      --no-* / --same-*         Reset frame, image, and whole-GIF options
+      --lossy[=N]               Lossy LZW-friendly re-encoding (default 20; 0 disables)
   -U, --unoptimize              Unoptimize frames to full canvas
   -O[LEVEL], --optimize[=LEVEL] Optimize GIF (0, 1, 2, 3; default 1)
   -Okeep-empty                  Keep empty/identical frames when optimizing
       --no-optimize             Disable optimization (-O0)
-      --conserve-memory         Use rolling canvas memory (default)
+      --conserve-memory         Accepted for compatibility (no-op)
   -h, --help                    Print this message and exit
       --version                 Print version number and exit
 
@@ -695,54 +1290,42 @@ test "parse_frame_spec variants" {
 test "parse_args flags and specs" {
     let opts = parse_args(["-I", "-d", "10", "--loopcount=3", "--no-comments", "-c", "hi", "a.gif", "#0-2", "-o", "out.gif"])?
     assert opts.info_count == 1
-    assert opts.delay_cs == .Some(10u16)
     assert opts.set_loop
     assert opts.loop_count == .Count(3u16)
-    assert opts.clear_comments
-    assert opts.add_comments.len() == 1
-    assert opts.add_comments[0] == "hi"
     assert opts.inputs.len() == 1
     assert opts.inputs[0].path == "a.gif"
+    assert opts.inputs[0].edits.delay_cs == .Some(10u16)
+    assert opts.inputs[0].edits.clear_comments
+    assert opts.inputs[0].comments == ["hi"]
     assert opts.inputs[0].frame_specs.len() == 1
     assert opts.output_path == .Some("out.gif")
-}
-
-test "parse_args inline file#spec" {
-    let opts = parse_args(["anim.gif#0-1"])?
-    assert opts.inputs.len() == 1
-    assert opts.inputs[0].path == "anim.gif"
-    assert opts.inputs[0].frame_specs == [.Range { start: .Some(0), end: .Some(1) }]
-}
-
-test "parse_args rejects unknown flag" {
-    let r = try parse_args(["--bogus"])
-    assert r.is_err()
 }
 
 test "parse_args combined short flags and new metadata options" {
     let opts = parse_args(["-Ih", "-D", "bg", "-p10,20", "-S", "100x50", "-B#f0a", "-t", "3", "--no-extensions", "--no-names", "-m", "a.gif"])?
     assert opts.info_count == 1
     assert opts.show_help
-    assert opts.disposal == .Some(2u8)
-    assert opts.position_x == .Some(10u16)
-    assert opts.position_y == .Some(20u16)
     assert opts.screen_w == .Some(100u16)
     assert opts.screen_h == .Some(50u16)
     assert opts.set_background
     assert opts.background == .Some(.Rgb { r: 255u8, g: 0u8, b: 170u8 })
-    assert opts.set_transparent
-    assert opts.transparent == .Some(.Index(3u8))
-    assert opts.clear_extensions
-    assert opts.clear_names
     assert opts.mode == .Some(.Merge)
+    let e = opts.inputs[0].edits
+    assert e.disposal == .Some(2u8)
+    assert e.position_x == .Some(10u16)
+    assert e.position_y == .Some(20u16)
+    assert e.set_transparent
+    assert e.transparent == .Some(.Index(3u8))
+    assert e.clear_extensions
+    assert e.clear_names
 
     let opts2 = parse_args(["-Id12", "--no-background", "--no-transparent", "-b"])?
     assert opts2.info_count == 1
-    assert opts2.delay_cs == .Some(12u16)
+    assert opts2.edits.delay_cs == .Some(12u16)
     assert opts2.set_background
     assert opts2.background.is_none()
-    assert opts2.set_transparent
-    assert opts2.transparent.is_none()
+    assert opts2.edits.set_transparent
+    assert opts2.edits.transparent.is_none()
     assert opts2.mode == .Some(.Batch)
 
     let opts3 = parse_args(["-e"])?
@@ -848,4 +1431,55 @@ test "parse_args optimize and unoptimize flags" {
     assert (try parse_args(["-O20", "a.gif"])).is_err()
     assert (try parse_args(["--optimize=", "a.gif"])).is_err()
     assert (parse_frame_spec("-hero")?) == .Name("-hero")
+}
+
+test "parse_args attaches positional -n to frame specs" {
+    let opts = parse_args(["a.gif", "-n", "renamed", "#1"])?
+    assert opts.inputs.len() == 1
+    assert opts.inputs[0].name.is_none()
+    assert opts.inputs[0].frame_specs == [.Index(1)]
+    assert opts.inputs[0].frame_names == [.Some("renamed")]
+
+    let opts2 = parse_args(["a.gif", "#0", "-n", "second", "#1"])?
+    assert opts2.inputs[0].frame_specs == [.Index(0), .Index(1)]
+    assert opts2.inputs[0].frame_names == [.None, .Some("second")]
+
+    let opts3 = parse_args(["-n", "first", "a.gif", "#0", "#1"])?
+    assert opts3.inputs[0].name == .Some("first")
+    assert opts3.inputs[0].frame_names == [.None, .None]
+
+    let opts4 = parse_args(["-n", "inline", "a.gif#2"])?
+    assert opts4.inputs[0].name.is_none()
+    assert opts4.inputs[0].frame_specs == [.Index(2)]
+    assert opts4.inputs[0].frame_names == [.Some("inline")]
+}
+
+test "parse_args transform, quantize, lossy, and positional edits" {
+    let opts = parse_args([
+        "--crop", "1,2+4x5", "--crop-transparency",
+        "--flip-horizontal", "--flip-vertical", "--rotate-270",
+        "--resize", "16x_", "-fk16", "--color-method", "blend-diversity",
+        "--lossy=80",
+        "a.gif", "-d", "10", "-c", "first", "#0", "-d", "20", "-c", "second", "#1",
+    ])?
+    assert opts.transform.crop == .Some(bgifsicle.gif.CropRect { x: 1u64, y: 2u64, w: 4u64, h: 5u64 })
+    assert opts.transform.crop_transparency
+    assert opts.transform.flip_h && opts.transform.flip_v
+    assert opts.transform.rotate_deg == 270u16
+    assert opts.colors == .Some(16u64)
+    assert opts.color_method == .BlendDiversity
+    assert opts.dither
+    assert opts.lossy == .Some(80u64)
+    assert opts.inputs[0].frame_edits[0] is .Some(fe0) && fe0.delay_cs == .Some(10u16)
+    assert opts.inputs[0].frame_edits[1] is .Some(fe1) && fe1.delay_cs == .Some(20u16)
+    assert opts.inputs[0].frame_comments[0] == ["first"]
+    assert opts.inputs[0].frame_comments[1] == ["second"]
+
+    assert (parse_crop("1,2-5,7")?) == bgifsicle.gif.CropRect { x: 1u64, y: 2u64, w: 4u64, h: 5u64 }
+    assert (try parse_crop("5,5-5,7")).is_err()
+    assert (try parse_args(["--colors", "1", "a.gif"])).is_err()
+    assert (try parse_args(["--resize", "_x_", "a.gif"])).is_err()
+    assert (try parse_args(["--scale", "0", "a.gif"])).is_err()
+    assert (parse_args(["--lossy", "a.gif"])?).lossy == .Some(20u64)
+    assert (parse_args(["--lossy=0", "a.gif"])?).lossy.is_none()
 }

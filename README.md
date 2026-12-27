@@ -6,13 +6,13 @@ A from-scratch rewrite of [gifsicle](https://www.lcdf.org/gifsicle/) in [Blood](
 
 ## Why
 
-`gifsicle` is the dependable Swiss-army knife for GIFs: inspect, optimize, resize, crop, and re-time animations from the command line. `bgifsicle` aims to be a compatible, dependency-free replacement written in Blood, with a pure-Blood GIF parser, LZW codec, and CLI.
+`gifsicle` is the dependable Swiss-army knife for GIFs: inspect, optimize, resize, crop, and re-time animations from the command line. `bgifsicle` aims to be a compatible replacement written in pure Blood (no external GIF/LZW C libraries; links only `libc`).
 
 ## Implemented in v1
 
-- **GIF87a / GIF89a codec** in pure Blood: block parser and writer, global and local color tables, interlacing helper (`deinterlace`), Graphic Control Extension (delay, disposal, transparency), NETSCAPE2.0/ANIMEXTS1.0 loop count, Comment Extensions (`0x21 0xFE`), `gifsicle` frame name extensions (`0x21 0xCE`), and verbatim preservation of unknown extension blocks.
-- **LZW codec**: pure-Blood LSB-first LZW decoder and encoder (unit-tested for round-trips, `KwKwK`, and dictionary resets at 4096 entries). Write operations pass through raw LZW sub-blocks untouched when pixels are unchanged so metadata edits and frame-change actions stay lossless and fast.
-- **Inspection**: `-I` / `--info` matching `gifsicle 1.96` output format (honors frame selection including `#name`, displays `#name` inline, matches `\a\b\v\f\n\r\t\\` and octal comment escaping, `end comment`, `extensions N` excluding `0xCE` name extensions, and `-I -I` to print info to stderr while still writing output).
+- **GIF87a / GIF89a codec** in pure Blood: block parser and writer, global and local color tables, interlacing helper (`deinterlace`), Graphic Control Extension (delay, disposal, transparency), loop count (reads `NETSCAPE2.0`/`ANIMEXTS1.0`, writes `NETSCAPE2.0`), Comment Extensions (`0x21 0xFE`), `gifsicle` frame name extensions (`0x21 0xCE`), and verbatim preservation of unknown extension blocks.
+- **LZW codec**: pure-Blood LSB-first LZW decoder and encoder (unit-tested for `KwKwK` and dictionary resets at 4096 entries via `lzw_encode`/`lzw_decode`; production code uses `lzw_decode_raw_into` and `lzw_encode_sub_blocks_reuse`). Write operations pass through raw LZW sub-blocks untouched when pixels are unchanged so metadata edits and frame-change actions stay lossless and fast.
+- **Inspection**: `-I` / `--info` matching `gifsicle 1.96` output format (honors frame selection including `#name`, displays `#name` inline, matches `\a\b\v\f\n\r\t\\` and octal comment escaping, `end comment`, `extensions N` excluding `0xCE` name extensions, and `-I -I` to print info to stderr while still writing output), plus `--color-info`/`--cinfo`, `--extension-info`/`--xinfo`, `--size-info`/`--sinfo`, and `-V`/`--verbose` (`--no-verbose`).
 - **Metadata & frame editing**:
   - `-d` / `--delay <cs>` — set frame delay in centiseconds
   - `-D` / `--disposal <method>` — set disposal (`none`, `asis`, `background`/`bg`, `previous`/`prev`, or `0..7`)
@@ -22,28 +22,42 @@ A from-scratch rewrite of [gifsicle](https://www.lcdf.org/gifsicle/) in [Blood](
   - `-t` / `--transparent <idx|#RGB|#RRGGBB>` and `--no-transparent` — set or clear frame transparency (exact-first then nearest RGB for `#hex`)
   - `-l` / `--loopcount[=<n>|forever]` and `--no-loopcount` — set or clear loop count
   - `-c` / `--comment <text>` and `--no-comments` — add comments or clear existing comments
-  - `-n` / `--name <text>` and `--no-names` — name the next frame (`0xCE`) or strip existing frame names
+  - `-n` / `--name <text>` and `--no-names` — name the next input's first frame or next `#spec` frame (`0xCE`), or strip existing frame names
   - `--no-extensions` — strip non-comment, non-name extension blocks (preserving GCE, loop, comments, and names)
+  - `--app-extension <NAME> <DATA>` and `--extension <NUM> <DATA>` — add application or custom extension blocks before the next frame
+  - `-i` / `--interlace` and `--no-interlace` — toggle interlacing for subsequent frames
+  - `-d`, `-D`, `-p`, `-t`, `--no-transparent`, `-c`, `-n`, `--no-comments`, `--no-extensions`, and `--no-names` apply positionally to subsequent inputs and `#spec` frames (sticky for `-d`/`-D`/`-p`/`-t`/`--no-*`, one-shot for `-c`/`-n`)
   - Frame selection: `#N`, `#-N`, `#A-B`, `#A-`, `#-B`, and `#name` (multiple specs per input file and inline `file.gif#spec`)
-  - Frame-change actions: `--delete FRAMES`, `--append GIFS`, `--insert-before FRAME GIFS`, `--replace FRAMES GIFS` (preserves first replaced frame's name unless overridden with `-n`), and `--done`
+  - Frame-change actions: `--delete FRAMES`, `--append GIFS`, `--insert-before FRAME GIFS` (uses the first matched target frame), `--replace FRAMES GIFS` (preserves first replaced frame's name unless overridden with `-n`), and `--done`
   - Merging multiple input GIFs (expands logical screen to max dimensions and promotes differing input global color tables to frame-level local color tables without quantization)
+- **Geometry transforms** (`crop -> crop-transparency -> flip -> rotate -> resize/scale`, premultiplied-alpha area-average downscale / bilinear upscale):
+  - `--crop <X,Y+WxH|X,Y-X2,Y2>` (exclusive end coordinates) and `--crop-transparency` (union opaque bbox across all frames)
+  - `--flip-horizontal`, `--flip-vertical`, `--rotate-90`, `--rotate-180`, `--rotate-270`, and `--no-rotate`
+  - `--resize <WxH>` (`_` keeps proportional axis), `--resize-width <W>`, `--resize-height <H>`, `--resize-fit <WxH>`, `--resize-touch <WxH>`, `--resize-geometry <GEOM>` (`>`, `<`, `!`, `%`), `--resize-method <sample|mix|box|catrom|mitchell|lanczos2|lanczos3>`, `--resize-colors <N>`, and `--scale <X[xY]>`
+- **Color reduction & lossy encoding**:
+  - `-k` / `--colors <N>` (`2..=256`), `--color-method <median-cut|diversity|blend-diversity>`, `-f` / `--dither`, `--no-dither` (integer Floyd-Steinberg error diffusion), `--gamma <G>` (default `2.2`)
+  - `--use-colormap <web|gray|bw|file.gif>`, `--use-exact-colormap <CMAP>`, `--gray`, `--change-color <C1> <C2>`, and `--transform-colormap <CMD>` (pipes each colormap as `R G B` lines through `/bin/sh -c`)
+  - `--lossy[=<N>]` (default `20`; `0` disables) — LZW-friendly horizontal run matching with damped error diffusion, keeping original sub-blocks when lossy output is not smaller
 - **Optimization & unoptimization**:
-  - `-U` / `--unoptimize` — expand frames to full logical screen `(0, 0, W, H)`, deinterlaced, with explicit pixels and self-contained disposal (`none` when opaque, `background` when transparent)
-  - `-O` / `-O1` / `--optimize=1` — store only changed bounding sub-rectangles, preserve existing color tables, and merge identical consecutive frames' delays
-  - `-O2` / `--optimize=2` — `-O1` plus transparency masking inside changed sub-rectangles and trailing palette shrinking (reusing GCT when smaller than emitting an LCT)
-  - `-O3` / `--optimize=3` — evaluates preserve / trailing-trim / full-compact × raw / transparency-masked candidates per frame, picks smallest encoded size, and promotes shared LCTs to GCT
-  - `-Okeep-empty` / `-Ono-keep-empty`, `-O0` / `--no-optimize`, and `--conserve-memory` (rolling 3-canvas compositor window used by default)
+  - `-U` / `--unoptimize` — expand frames to full logical screen `(0, 0, W, H)`, deinterlaced, with explicit pixels and self-contained disposal (`none` when opaque, `background` when transparent); falls back to returning the input unchanged if a composited frame exceeds 256 colors (255 with transparency)
+  - `-O` / `-O1` / `--optimize=1` — store only changed bounding sub-rectangles (falling back to transparency masking or original frame/GIF to stay lossless when a changed rect exceeds 256 colors), and merge identical consecutive frames' delays
+  - `-O2` / `--optimize=2` — `-O1` plus transparency masking inside changed sub-rectangles, shared LCT→GCT promotion, and trailing palette shrinking (reusing the GCT when equal to it)
+  - `-O3` / `--optimize=3` — evaluates preserve / trailing-trim / full-compact × raw / transparency-masked candidates per frame, picks smallest encoded size, promotes shared LCTs to GCT, and compacts the GCT
+  - `-Okeep-empty` / `-Ono-keep-empty`, `-O0` / `--no-optimize`, and `--conserve-memory` (accepted for compatibility; currently a no-op)
 - **Modes**:
   - `-m` / `--merge` — combine inputs and write output (default)
   - `-b` / `--batch` — modify input files in place atomically (rejects `-o` and `-`; validates all inputs before writing)
   - `-e` / `--explode` — write one file per frame (`input.000`, `input.001`, …) preserving logical screen and loop count (rejects `-o` and `-`)
-- **Output & CLI**: `-o` / `--output <file>`, stdin/stdout (`-`), combined short flags (e.g. `-Ih`, `-Id10`, `-p10,20`, `-B#f0a`), `-h` / `--help`, `--version`, and `bgifsicle:` errors to stderr with exit code `1`.
-- **Differential test harness**: `tests/diff_test.sh` compares `bgifsicle` against `/usr/bin/gifsicle` on any real `.gif` files placed in `tests/fixtures/`.
+  - `-E` / `--explode-by-name` — same as `-e`, naming files `input.<name>` when named (falling back to `input.000`)
+- **Output & CLI**: `-o` / `--output <file>`, stdin/stdout (`-`), combined short flags (e.g. `-Ih`, `-Id10`, `-p10,20`, `-B#f0a`), `-h` / `--help`, `--version`, `--careful` (explicit GCE on every frame in multi-frame animations), `--nextfile`/`--multifile` (concatenated GIF streams), `-w`/`--no-warnings`, `--no-ignore-errors`, `-j`/`--threads[=N]` (compatibility option; single-threaded), `--no-*`/`--same-*` reset flags, and `bgifsicle:` errors to stderr with exit code `1`.
+- **Differential test harness**: `tests/diff_test.sh` compares `bgifsicle` against `/usr/bin/gifsicle` on the committed `.gif` fixtures in `tests/fixtures/` (exact `--info` parity, structural + pixel/timing roundtrips, positional `-n`/`-d`/`-c`, crop/flip/rotate/resize/scale, `--colors --dither`, `--lossy`, `--cinfo`/`--xinfo`/`--sinfo`, `-i`, `--change-color`, `--use-exact-colormap`, `--transform-colormap`, `--multifile --careful`, `-E`, `--app-extension`/`--extension`, and exact rendered pixels + timing for `-U` and `-O1`..`-O3`).
 
-## Deferred to v2
+## Known limitations vs `gifsicle 1.96`
 
-- Lossy compression (`--lossy[=N]`)
-- Geometry transforms (`--resize`, `--scale`, `--crop`, `--flip-*`, `--rotate-*`)
+- `--conserve-memory` and `-j`/`--threads` are accepted for CLI compatibility (no-op / single-threaded).
+- `--insert-before` targets the first matching frame.
+- `--crop`, `--flip-*`, and `--rotate-*` apply globally to the whole GIF rather than per-frame.
+- `--lossy` uses horizontal run matching with damped error diffusion rather than full LZW-dictionary phrase matching.
 
 ## Usage
 
@@ -67,19 +81,21 @@ Requires [Blood](https://github.com/anomalyco/blood) `0.0.23` or newer and Clang
 export PATH="$HOME/.blood/bin:$PATH"
 
 blood check           # typecheck and verify
-blood test            # run the unit test suite (28 tests)
+blood test            # run the unit test suite (25 tests)
 blood lint --dead --entry bgifsicle.main # lint and dead-code check
 blood build           # build the bgifsicle binary
 blood build --release # build an optimized release binary
 ```
 
-To run differential checks against `gifsicle 1.96`, drop one or more real `.gif` files into [`tests/fixtures/`](tests/fixtures/README.md) and run:
+Run differential checks against `gifsicle 1.96` on the fixtures in [`tests/fixtures/`](tests/fixtures/README.md):
 
 ```sh
 ./tests/diff_test.sh
 ```
 
 ## Performance vs `gifsicle 1.96`
+
+> **Note:** The benchmark tables below are historical snapshots recorded on earlier commits (prior to the lossless `-U`/`-O` fallback guards and positional `-n` fix). The real-world GIFs are not committed to this repository, so they cannot be reproduced from the repo alone.
 
 Paired (interleaved) benchmarks comparing `bgifsicle` (`--release`) against `/usr/bin/gifsicle 1.96` on generated 8-bit LZW fixtures (9 runs each after warmup), median (min):
 
@@ -107,7 +123,7 @@ Paired (interleaved) benchmarks comparing `bgifsicle` (`--release`) against `/us
 | `large` passthrough | 5.57 (4.69) ms | 39.59 (34.98) ms | **7.1×** |
 | `large --delete #f15` | 6.19 (5.54) ms | 36.04 (34.05) ms | **5.8×** |
 
-On `--info`, `bgifsicle` skips compressed image payloads via `decode_gif_info` without allocating sub-block buffers. On write operations, `bgifsicle` stores raw wire sub-blocks contiguously and pre-sizes the output writer, passing LZW data through untouched while `gifsicle` decodes and re-encodes LZW.
+On `--info`, `bgifsicle` skips compressed image payloads via `decode_gif_info` without allocating sub-block buffers. On write operations, `bgifsicle` stores raw wire sub-blocks contiguously and passes LZW data through untouched while `gifsicle` decodes and re-encodes LZW.
 
 ### Optimization & unoptimization vs `gifsicle 1.96`
 
@@ -171,12 +187,12 @@ Paired (interleaved) benchmarks (`BLOOD_CPU=native blood build --release --opt 3
 | Binary | Size |
 | --- | ---: |
 | `/usr/bin/gifsicle` 1.96 | 215,648 B |
-| `bgifsicle` (`blood build --release --opt z`) | 293,192 B (1.36×) |
-| `bgifsicle` (`blood build --release --opt s`) | 313,672 B (1.45×) |
-| `bgifsicle` (`BLOOD_CPU=native blood build --release --opt 3`) | 411,976 B (1.91×) |
-| `bgifsicle` (`blood build --release` / `--opt 3`) | 489,800 B (2.27×) |
+| `bgifsicle` (`blood build --release --opt z`) | 645,448 B (2.99×) |
+| `bgifsicle` (`blood build --release --opt s`) | 391,496 B (1.82×) |
+| `bgifsicle` (`BLOOD_CPU=native blood build --release --opt 3`) | 514,376 B (2.39×) |
+| `bgifsicle` (`blood build --release` / `--opt 3`) | 592,200 B (2.75×) |
 
-`--opt z` includes ~51.9 KB of `.blood_blame` diagnostic metadata and Blood's ~76 KB empty-binary runtime floor (`--opt z`). Keeping the zero-clone indexed single-GCT optimizer path alongside the unified RGBA optimizer restores full `-O1`/`-O2`/`-O3` speed (12/12 wins vs `gifsicle 1.96` on real GIFs under both `--opt z` and `BLOOD_CPU=native --opt 3`) while staying under the 288 KiB (`294,912 B`) CI budget with zero functional or output-GIF size regressions.
+Measured on Linux x86_64 (`--opt z` measured on current HEAD after adding `--transform-colormap` / `std.sys.Process`; `.blood_blame` accounts for 118,932 B / ~118.9 KB; the other 3 rows are from earlier before the high-value batch). CI reports the `--opt z` release binary size without enforcing a hard cap while features are being added.
 
 ## Repository layout
 
@@ -188,12 +204,14 @@ Paired (interleaved) benchmarks (`BLOOD_CPU=native blood build --release --opt 3
 | `gif/lzw.blood` | Pure-Blood LSB-first LZW decoder and encoder |
 | `gif/decode.blood` | GIF87a/GIF89a block parser (`decode_gif`, `decode_gif_info`) and `deinterlace` helper |
 | `gif/encode.blood` | GIF87a/GIF89a writer with raw LZW passthrough |
-| `gif/optimize.blood` | Rolling-canvas RGBA compositor, unoptimizer (`-U`), and optimizer (`-O1`..`-O3`) |
+| `gif/optimize.blood` | RGBA & indexed-fast-path compositor, unoptimizer (`-U`), and lossless optimizer (`-O1`..`-O3`) |
+| `gif/quantize.blood` | Color quantization (`median-cut`, `diversity`, `blend-diversity`), Floyd-Steinberg dithering, and lossy encoding |
+| `gif/transform.blood` | Geometry transforms (`crop`, `crop-transparency`, `flip`, `rotate`, `resize`, `scale`) |
 | `cli/args.blood` | `gifsicle`-compatible flag, combined short flag, `#spec`/`#name`, and frame-action parser |
 | `cli/ops.blood` | Frame selection (`#name`), merging (GCT→LCT promotion), metadata edits, and frame-change actions |
 | `cli/info.blood` | `--info` formatter matching `gifsicle 1.96` |
 | `tests/diff_test.sh` | Differential test script against `/usr/bin/gifsicle` |
-| `tests/fixtures/` | Directory for real `.gif` fixtures |
+| `tests/fixtures/` | Committed deterministic `.gif` fixtures for differential tests |
 
 ## License
 

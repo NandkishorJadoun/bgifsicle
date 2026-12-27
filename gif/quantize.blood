@@ -1,0 +1,982 @@
+namespace bgifsicle.gif
+
+/// Palette selection method for `--colors`.
+@derive(Copy, Eq)
+pub enum ColorMethod {
+    MedianCut,
+    Diversity,
+    BlendDiversity,
+}
+
+priv struct ColorBox {
+    start: u64
+    end: u64
+}
+
+priv fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn rgb_r(px: u32) -> i32 { ((px >> 16) & 0xFFu32).to_i32() }
+priv fn rgb_g(px: u32) -> i32 { ((px >> 8) & 0xFFu32).to_i32() }
+priv fn rgb_b(px: u32) -> i32 { (px & 0xFFu32).to_i32() }
+
+priv fn channel_val(px: u32, ch: u8) -> i32 {
+    if ch == 0u8 { rgb_r(px) } else if ch == 1u8 { rgb_g(px) } else { rgb_b(px) }
+}
+
+@overflow(wrap)
+priv fn collect_histogram_into(pixels: [u32], mut uniq: Vec<u32>, mut counts: Vec<u64>, mut ht_keys: Vec<u32>, mut ht_vals: Vec<u32>) {
+    let ht_mask = ht_keys.len() - 1u64
+    for px in pixels {
+        if px == TRANSPARENT_PX {
+            continue
+        }
+        let slot: u64 = ((px * 2654435761u32) >> 16).to_u64() & ht_mask
+        let inserted = false
+        let s = slot
+        loop {
+            let existing = ht_keys[s]
+            if existing == px {
+                let ui = ht_vals[s].to_u64()
+                counts[ui] = counts[ui] + 1u64
+                inserted = true
+                break
+            }
+            if existing == 0u32 {
+                break
+            }
+            s = (s + 1u64) & ht_mask
+        }
+        if !inserted {
+            // Rehash if load factor exceeds 50%
+            if (uniq.len() + 1u64) * 2u64 >= ht_keys.len() {
+                let new_cap = ht_keys.len() * 2u64
+                let new_mask = new_cap - 1u64
+                let nkeys: Vec<u32> = Vec.filled<u32>(new_cap, 0u32)
+                let nvals: Vec<u32> = Vec.filled<u32>(new_cap, 0u32)
+                for ui in 0..uniq.len() {
+                    let upx = uniq[ui]
+                    let ns: u64 = ((upx * 2654435761u32) >> 16).to_u64() & new_mask
+                    loop (p: u64 = ns) {
+                        if nkeys[p] == 0u32 {
+                            nkeys[p] = upx
+                            nvals[p] = ui.to_u32()
+                            break
+                        }
+                        continue((p + 1u64) & new_mask)
+                    }
+                }
+                ht_keys = nkeys
+                ht_vals = nvals
+                ht_mask = new_mask
+                let rs: u64 = ((px * 2654435761u32) >> 16).to_u64() & ht_mask
+                loop (p: u64 = rs) {
+                    if ht_keys[p] == 0u32 {
+                        ht_keys[p] = px
+                        ht_vals[p] = uniq.len().to_u32()
+                        break
+                    }
+                    continue((p + 1u64) & ht_mask)
+                }
+            } else {
+                ht_keys[s] = px
+                ht_vals[s] = uniq.len().to_u32()
+            }
+            uniq.push(px)
+            counts.push(1u64)
+        }
+    }
+}
+
+priv fn box_split_axis(uniq: [u32], order: [u64], start: u64, end: u64) -> (u8, i32) {
+    let min_r = 255i32
+    let max_r = 0i32
+    let min_g = 255i32
+    let max_g = 0i32
+    let min_b = 255i32
+    let max_b = 0i32
+    for i in start..end {
+        let px = uniq[order[i]]
+        let r = rgb_r(px)
+        let g = rgb_g(px)
+        let b = rgb_b(px)
+        if r < min_r { min_r = r }
+        if r > max_r { max_r = r }
+        if g < min_g { min_g = g }
+        if g > max_g { max_g = g }
+        if b < min_b { min_b = b }
+        if b > max_b { max_b = b }
+    }
+    let rr = max_r - min_r
+    let rg = max_g - min_g
+    let rb = max_b - min_b
+    if rr >= rg && rr >= rb {
+        (0u8, rr)
+    } else if rg >= rb {
+        (1u8, rg)
+    } else {
+        (2u8, rb)
+    }
+}
+
+priv fn shell_sort_box(uniq: [u32], mut order: Vec<u64>, start: u64, end: u64, ch: u8) {
+    let n = end - start
+    let gap = n / 2u64
+    while gap > 0u64 {
+        let i = gap
+        while i < n {
+            let tmp_idx = order[start + i]
+            let tmp_val = channel_val(uniq[tmp_idx], ch)
+            let j = i
+            while j >= gap {
+                let prev_idx = order[start + j - gap]
+                if channel_val(uniq[prev_idx], ch) > tmp_val {
+                    order[start + j] = prev_idx
+                    j = j - gap
+                } else {
+                    break
+                }
+            }
+            order[start + j] = tmp_idx
+            i = i + 1u64
+        }
+        gap = gap / 2u64
+    }
+}
+
+priv fn box_average_rgb(uniq: [u32], counts: [u64], order: [u64], start: u64, end: u64) -> Rgb {
+    let sum_r: u64 = 0u64
+    let sum_g: u64 = 0u64
+    let sum_b: u64 = 0u64
+    let total: u64 = 0u64
+    for i in start..end {
+        let ui = order[i]
+        let px = uniq[ui]
+        let c = counts[ui]
+        sum_r = sum_r + rgb_r(px).to_u64() * c
+        sum_g = sum_g + rgb_g(px).to_u64() * c
+        sum_b = sum_b + rgb_b(px).to_u64() * c
+        total = total + c
+    }
+    if total == 0u64 {
+        return Rgb { r: 0u8, g: 0u8, b: 0u8 }
+    }
+    let half = total / 2u64
+    Rgb {
+        r: ((sum_r + half) / total).to_u8(),
+        g: ((sum_g + half) / total).to_u8(),
+        b: ((sum_b + half) / total).to_u8(),
+    }
+}
+
+priv fn rgb_dist_sq(r1: i32, g1: i32, b1: i32, c: Rgb) -> i64 {
+    let dr = (r1 - c.r.to_i32()).to_i64()
+    let dg = (g1 - c.g.to_i32()).to_i64()
+    let db = (b1 - c.b.to_i32()).to_i64()
+    dr * dr + dg * dg + db * db
+}
+
+priv fn quantize_median_cut(uniq: [u32], counts: [u64], max_colors: u64) -> Vec<Rgb> {
+    let n = uniq.len()
+    let order: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i in 0..n {
+        order.push(i)
+    }
+    let boxes: Vec<ColorBox> = Vec.with_capacity<ColorBox>(max_colors)
+    boxes.push(ColorBox { start: 0u64, end: n })
+
+    while boxes.len() < max_colors {
+        let best_bi: Option<u64> = .None
+        let best_score: i64 = -1i64
+        let best_ch: u8 = 0u8
+        for bi in 0..boxes.len() {
+            let bx = boxes[bi]
+            if bx.end - bx.start < 2u64 {
+                continue
+            }
+            let (ch, rng) = box_split_axis(uniq, order.view_of(), bx.start, bx.end)
+            let score = rng.to_i64()
+            if score > best_score {
+                best_score = score
+                best_bi = .Some(bi)
+                best_ch = ch
+            }
+        }
+        let .Some(bi) = best_bi else { break }
+        if best_score <= 0i64 {
+            break
+        }
+        let bx = boxes[bi]
+        shell_sort_box(uniq, mut order, bx.start, bx.end, best_ch)
+
+        // Weighted median split by pixel count
+        let total: u64 = 0u64
+        for i in bx.start..bx.end {
+            total = total + counts[order[i]]
+        }
+        let half = total / 2u64
+        let acc: u64 = 0u64
+        let mid = bx.start + 1u64
+        for i in bx.start..(bx.end - 1u64) {
+            acc = acc + counts[order[i]]
+            mid = i + 1u64
+            if acc >= half {
+                break
+            }
+        }
+        boxes[bi] = ColorBox { start: bx.start, end: mid }
+        boxes.push(ColorBox { start: mid, end: bx.end })
+    }
+
+    let out: Vec<Rgb> = Vec.with_capacity<Rgb>(boxes.len())
+    for bx in boxes {
+        out.push(box_average_rgb(uniq, counts, order.view_of(), bx.start, bx.end))
+    }
+    out
+}
+
+priv fn quantize_diversity(uniq: [u32], counts: [u64], max_colors: u64, blend: bool) -> Vec<Rgb> {
+    let n = uniq.len()
+    let picked: Vec<bool> = Vec.filled<bool>(n, false)
+    let min_d: Vec<i64> = Vec.filled<i64>(n, 1_000_000_000i64)
+    let out: Vec<Rgb> = Vec.with_capacity<Rgb>(max_colors)
+
+    // First color: most frequent
+    let first_i: u64 = 0u64
+    let first_c: u64 = 0u64
+    for i in 0..n {
+        if counts[i] > first_c {
+            first_c = counts[i]
+            first_i = i
+        }
+    }
+    while out.len() < max_colors {
+        let pick_i = if out.is_empty() {
+            first_i
+        } else {
+            let best_i: Option<u64> = .None
+            let best_s: i64 = -1i64
+            for i in 0..n {
+                if picked[i] {
+                    continue
+                }
+                let s: i64 = if blend {
+                    min_d[i] * (counts[i].to_i64() + 1i64)
+                } else {
+                    min_d[i]
+                }
+                if s > best_s {
+                    best_s = s
+                    best_i = .Some(i)
+                }
+            }
+            let .Some(bi) = best_i else { break }
+            bi
+        }
+        picked[pick_i] = true
+        let px = uniq[pick_i]
+        let c = Rgb { r: rgb_r(px).to_u8(), g: rgb_g(px).to_u8(), b: rgb_b(px).to_u8() }
+        out.push(c)
+        for i in 0..n {
+            if !picked[i] {
+                let upx = uniq[i]
+                let d = rgb_dist_sq(rgb_r(upx), rgb_g(upx), rgb_b(upx), c)
+                if d < min_d[i] {
+                    min_d[i] = d
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Builds a palette of at most `max_colors` opaque colors from `uniq`/`counts`.
+priv fn quantize_histogram(uniq: [u32], counts: [u64], max_colors: u64, method: ColorMethod) -> ColorTable {
+    let lim = if max_colors == 0u64 { 1u64 } else if max_colors > 256u64 { 256u64 } else { max_colors }
+    let palette: Vec<Rgb> = if uniq.len() <= lim {
+        let out: Vec<Rgb> = Vec.with_capacity<Rgb>(uniq.len())
+        for px in uniq {
+            out.push(Rgb { r: rgb_r(px).to_u8(), g: rgb_g(px).to_u8(), b: rgb_b(px).to_u8() })
+        }
+        out
+    } else {
+        match method {
+            .MedianCut => quantize_median_cut(uniq, counts, lim),
+            .Diversity => quantize_diversity(uniq, counts, lim, false),
+            .BlendDiversity => quantize_diversity(uniq, counts, lim, true),
+        }
+    }
+    if palette.is_empty() {
+        palette.push(Rgb { r: 0u8, g: 0u8, b: 0u8 })
+    }
+    ColorTable { colors: palette }
+}
+
+/// Quantizes `pixels` (skipping `TRANSPARENT_PX`) into up to `max_colors` entries.
+pub fn quantize_colors(pixels: [u32], max_colors: u64, method: ColorMethod) -> ColorTable {
+    let uniq: Vec<u32> = []
+    let counts: Vec<u64> = []
+    let ht_keys: Vec<u32> = Vec.filled<u32>(4096u64, 0u32)
+    let ht_vals: Vec<u32> = Vec.filled<u32>(4096u64, 0u32)
+    collect_histogram_into(pixels, mut uniq, mut counts, mut ht_keys, mut ht_vals)
+    quantize_histogram(uniq.view_of(), counts.view_of(), max_colors, method)
+}
+
+/// Maps RGBA pixels to palette indices, optionally applying Floyd-Steinberg error diffusion.
+pub fn map_and_dither(
+    pixels: [u32],
+    width: u64,
+    height: u64,
+    ct: ColorTable,
+    dither: bool,
+    trans_idx: Option<u8>,
+) -> Vec<u8> {
+    let n = width * height
+    let out: Vec<u8> = Vec.filled<u8>(n, 0u8)
+    if n == 0u64 {
+        return out
+    }
+    let cols = ct.colors.view_of()
+    let lut = PaletteLut.from_colors(cols)
+    let ti_u8 = trans_idx ?? 0u8
+
+    if !dither {
+        for i in 0..n {
+            let px = pixels[i]
+            if px == TRANSPARENT_PX {
+                out[i] = ti_u8
+            } else {
+                let exact = lut.lookup(px)
+                out[i] = if exact >= 0 {
+                    exact.to_u8()
+                } else {
+                    nearest_rgb(cols, rgb_r(px).to_u8(), rgb_g(px).to_u8(), rgb_b(px).to_u8(), trans_idx).to_u8()
+                }
+            }
+        }
+        return out
+    }
+
+    // Two-row error buffers scaled by 16 for integer Floyd-Steinberg diffusion
+    let cur_er: Vec<i32> = Vec.filled<i32>(width, 0i32)
+    let cur_eg: Vec<i32> = Vec.filled<i32>(width, 0i32)
+    let cur_eb: Vec<i32> = Vec.filled<i32>(width, 0i32)
+    let nxt_er: Vec<i32> = Vec.filled<i32>(width, 0i32)
+    let nxt_eg: Vec<i32> = Vec.filled<i32>(width, 0i32)
+    let nxt_eb: Vec<i32> = Vec.filled<i32>(width, 0i32)
+
+    for y in 0..height {
+        let row = y * width
+        for x in 0..width {
+            nxt_er[x] = 0i32
+            nxt_eg[x] = 0i32
+            nxt_eb[x] = 0i32
+        }
+        for x in 0..width {
+            let p = row + x
+            let px = pixels[p]
+            if px == TRANSPARENT_PX {
+                out[p] = ti_u8
+                continue
+            }
+            let tr = clamp_i32(rgb_r(px) + (cur_er[x] / 16i32), 0i32, 255i32)
+            let tg = clamp_i32(rgb_g(px) + (cur_eg[x] / 16i32), 0i32, 255i32)
+            let tb = clamp_i32(rgb_b(px) + (cur_eb[x] / 16i32), 0i32, 255i32)
+            let packed = pack_rgb(Rgb { r: tr.to_u8(), g: tg.to_u8(), b: tb.to_u8() })
+            let exact = lut.lookup(packed)
+            let idx_u64 = if exact >= 0 {
+                exact.to_u64()
+            } else {
+                nearest_rgb(cols, tr.to_u8(), tg.to_u8(), tb.to_u8(), trans_idx)
+            }
+            out[p] = idx_u64.to_u8()
+            let chosen = cols[idx_u64]
+            let err_r = clamp_i32(tr - chosen.r.to_i32(), -64i32, 64i32)
+            let err_g = clamp_i32(tg - chosen.g.to_i32(), -64i32, 64i32)
+            let err_b = clamp_i32(tb - chosen.b.to_i32(), -64i32, 64i32)
+            if x + 1u64 < width {
+                cur_er[x + 1u64] = cur_er[x + 1u64] + err_r * 7i32
+                cur_eg[x + 1u64] = cur_eg[x + 1u64] + err_g * 7i32
+                cur_eb[x + 1u64] = cur_eb[x + 1u64] + err_b * 7i32
+            }
+            if y + 1u64 < height {
+                if x > 0u64 {
+                    nxt_er[x - 1u64] = nxt_er[x - 1u64] + err_r * 3i32
+                    nxt_eg[x - 1u64] = nxt_eg[x - 1u64] + err_g * 3i32
+                    nxt_eb[x - 1u64] = nxt_eb[x - 1u64] + err_b * 3i32
+                }
+                nxt_er[x] = nxt_er[x] + err_r * 5i32
+                nxt_eg[x] = nxt_eg[x] + err_g * 5i32
+                nxt_eb[x] = nxt_eb[x] + err_b * 5i32
+                if x + 1u64 < width {
+                    nxt_er[x + 1u64] = nxt_er[x + 1u64] + err_r
+                    nxt_eg[x + 1u64] = nxt_eg[x + 1u64] + err_g
+                    nxt_eb[x + 1u64] = nxt_eb[x + 1u64] + err_b
+                }
+            }
+        }
+        cur_er = nxt_er
+        cur_eg = nxt_eg
+        cur_eb = nxt_eb
+        nxt_er = Vec.filled<i32>(width, 0i32)
+        nxt_eg = Vec.filled<i32>(width, 0i32)
+        nxt_eb = Vec.filled<i32>(width, 0i32)
+    }
+    out
+}
+
+/// Reduces an entire GIF to a shared global color table of at most `target_colors` entries.
+pub fn reduce_gif_colors(gif: GifFile, target_colors: u64, dither: bool, method: ColorMethod) -> GifFile fails { GifError } {
+    if target_colors < 2u64 || target_colors > 256u64 {
+        fail .InvalidColorCount
+    }
+    if gif.frames.is_empty() {
+        return build_result_gif(gif, move clone_color_table_opt(gif.screen.global_color_table), move [])
+    }
+
+    let sw = gif.screen.width.to_u64()
+    let sh = gif.screen.height.to_u64()
+    let rendered = render_rgba_frames(gif)?
+
+    let any_trans = false
+    let uniq: Vec<u32> = []
+    let counts: Vec<u64> = []
+    let ht_keys: Vec<u32> = Vec.filled<u32>(4096u64, 0u32)
+    let ht_vals: Vec<u32> = Vec.filled<u32>(4096u64, 0u32)
+    for rf in rendered {
+        if !any_trans && has_transparent_pixel(rf.pixels.view_of()) {
+            any_trans = true
+        }
+        collect_histogram_into(rf.pixels.view_of(), mut uniq, mut counts, mut ht_keys, mut ht_vals)
+    }
+
+    let max_opaque = if any_trans { target_colors - 1u64 } else { target_colors }
+    let base_ct = quantize_histogram(uniq.view_of(), counts.view_of(), max_opaque, method)
+    let pal = base_ct.colors
+    let trans_idx: Option<u8> = if any_trans {
+        let ti = pal.len().to_u8()
+        pal.push(Rgb { r: 0u8, g: 0u8, b: 0u8 })
+        .Some(ti)
+    } else {
+        .None
+    }
+    if pal.len() < 2u64 {
+        pal.push(Rgb { r: 0u8, g: 0u8, b: 0u8 })
+    }
+    let out_gct = ColorTable { colors: pal }
+    let min_cs = min_code_size_for_colors(out_gct.len())
+    let enc_scratch = LzwEncodeScratch.new()
+    let out_frames: Vec<Frame> = Vec.with_capacity<Frame>(rendered.len())
+
+    for rf in rendered {
+        let ht = has_transparent_pixel(rf.pixels.view_of())
+        let ti_opt: Option<u8> = if ht { trans_idx } else { .None }
+        let idx = map_and_dither(rf.pixels.view_of(), sw, sh, out_gct, dither, ti_opt)
+        let raw_sub = lzw_encode_sub_blocks_reuse(min_cs, idx.view_of(), mut enc_scratch)?
+        out_frames.push(make_frame(
+            0u16, 0u16, gif.screen.width, gif.screen.height, false, false,
+            .None,
+            make_gce_opt(rf.delay_cs, if ht { 2u8 } else { 0u8 }, rf.user_input, ti_opt),
+            rf.leading_extensions.view_of(),
+            min_cs, move raw_sub,
+        ))
+    }
+
+    let out_gct_len = out_gct.len()
+    let res = build_result_gif(gif, move .Some(out_gct), move out_frames)
+    if res.screen.bg_color_index.to_u64() >= out_gct_len {
+        res.screen.bg_color_index = 0u8
+    }
+    res
+}
+
+/// Encodes an RGBA frame using lossy LZW-friendly run/repeat matching with damped
+/// horizontal error diffusion. Keeps the original sub-blocks if lossy output is larger.
+pub fn lossy_encode_sub_blocks(
+    pixels: [u32],
+    width: u64,
+    height: u64,
+    ct: ColorTable,
+    trans_idx: Option<u8>,
+    lossiness: u64,
+    mut enc_scratch: LzwEncodeScratch,
+) -> Vec<u8> fails { GifError } {
+    let n = width * height
+    let cols = ct.colors.view_of()
+    let out_idx: Vec<u8> = Vec.filled<u8>(n, 0u8)
+    let ti_u8 = trans_idx ?? 0u8
+    // Squared RGB distance budget per pixel scaled from lossiness
+    let thresh: i64 = (lossiness.to_i64() * lossiness.to_i64()) / 8i64
+
+    for y in 0..height {
+        let row = y * width
+        let er: i32 = 0i32
+        let eg: i32 = 0i32
+        let eb: i32 = 0i32
+        let prev_idx: i64 = -1i64
+        for x in 0..width {
+            let p = row + x
+            let px = pixels[p]
+            if px == TRANSPARENT_PX {
+                out_idx[p] = ti_u8
+                er = 0i32
+                eg = 0i32
+                eb = 0i32
+                prev_idx = -1i64
+                continue
+            }
+            let tr = clamp_i32(rgb_r(px) + er, 0i32, 255i32)
+            let tg = clamp_i32(rgb_g(px) + eg, 0i32, 255i32)
+            let tb = clamp_i32(rgb_b(px) + eb, 0i32, 255i32)
+
+            let best_u = nearest_rgb(cols, tr.to_u8(), tg.to_u8(), tb.to_u8(), trans_idx)
+            let best_d = rgb_dist_sq(tr, tg, tb, cols[best_u])
+
+            let chosen_u = best_u
+            if prev_idx >= 0i64 {
+                let pu = prev_idx.to_u64()
+                let prev_d = rgb_dist_sq(tr, tg, tb, cols[pu])
+                if prev_d <= best_d + thresh {
+                    chosen_u = pu
+                }
+            }
+
+            out_idx[p] = chosen_u.to_u8()
+            let chosen_c = cols[chosen_u]
+            er = clamp_i32((tr - chosen_c.r.to_i32()) / 2i32, -32i32, 32i32)
+            eg = clamp_i32((tg - chosen_c.g.to_i32()) / 2i32, -32i32, 32i32)
+            eb = clamp_i32((tb - chosen_c.b.to_i32()) / 2i32, -32i32, 32i32)
+            prev_idx = chosen_u.to_i64()
+        }
+    }
+
+    let min_cs = min_code_size_for_colors(ct.len())
+    lzw_encode_sub_blocks_reuse(min_cs, out_idx.view_of(), mut enc_scratch)?
+}
+
+/// Applies lossy LZW-friendly re-encoding to every frame while preserving palettes and timing.
+pub fn apply_lossy(gif: GifFile, lossiness: u64) -> GifFile fails { GifError } {
+    if lossiness == 0u64 || gif.frames.is_empty() {
+        return build_result_gif(gif, move clone_color_table_opt(gif.screen.global_color_table), move clone_frames(gif.frames.view_of()))
+    }
+    let dec_scratch = LzwDecodeScratch.new()
+    let enc_scratch = LzwEncodeScratch.new()
+    let dec_out: Vec<u8> = []
+    let out_frames: Vec<Frame> = Vec.with_capacity<Frame>(gif.frames.len())
+
+    for frame in gif.frames {
+        let ct = match active_color_table(frame, gif.screen.global_color_table) {
+            .Some(c) => c,
+            .None => fail .NoColorTable,
+        }
+        let gce = gce_or_default(frame.gce, 0u8)
+        let fw = frame.width.to_u64()
+        let fh = frame.height.to_u64()
+        let total = fw * fh
+        let inter = decode_frame_into(frame, mut dec_scratch, mut dec_out)?
+        let idx: [u8] = if frame.interlaced { inter.view_of() } else { dec_out.view_of()[0..total] }
+        let cols = ct.colors.view_of()
+        let rgba: Vec<u32> = Vec.with_capacity<u32>(total)
+        for p in 0..total {
+            let b = idx[p]
+            if gce.transparent_index == .Some(b) {
+                rgba.push(TRANSPARENT_PX)
+            } else {
+                let bu = b.to_u64()
+                rgba.push(if bu < cols.len() { pack_rgb(cols[bu]) } else { 0xFF000000u32 })
+            }
+        }
+        let lossy_sub = lossy_encode_sub_blocks(rgba.view_of(), fw, fh, ct, gce.transparent_index, lossiness, mut enc_scratch)?
+        if lossy_sub.len() < frame.image_data.raw_sub_blocks.len() {
+            let min_cs = min_code_size_for_colors(ct.len())
+            out_frames.push(make_frame(
+                frame.left, frame.top, frame.width, frame.height, false, frame.sorted,
+                move clone_color_table_opt(frame.local_color_table),
+                frame.gce,
+                frame.leading_extensions.view_of(),
+                min_cs, move lossy_sub,
+            ))
+        } else {
+            out_frames.push(clone_frame(frame))
+        }
+    }
+    build_result_gif(gif, move clone_color_table_opt(gif.screen.global_color_table), move out_frames)
+}
+
+pub fn clone_frames(frames: [Frame]) -> Vec<Frame> {
+    let out: Vec<Frame> = Vec.with_capacity<Frame>(frames.len())
+    for f in frames {
+        out.push(clone_frame(f))
+    }
+    out
+}
+
+/// Natural log approximation for `x > 0` (range reduction + atanh series).
+priv fn ln_f64(x: f64) -> f64 {
+    if x <= 0.0 {
+        return -1000.0
+    }
+    let v = x
+    let k: i64 = 0i64
+    let ln2 = 0.6931471805599453
+    while v > 1.5 {
+        v = v * 0.5
+        k = k + 1i64
+    }
+    while v < 0.75 {
+        v = v * 2.0
+        k = k - 1i64
+    }
+    let t = (v - 1.0) / (v + 1.0)
+    let t2 = t * t
+    let term = t
+    let sum = t
+    for i in 1..12u64 {
+        term = term * t2
+        sum = sum + term / (2u64 * i + 1u64).to_f64()
+    }
+    2.0 * sum + k.to_f64() * ln2
+}
+
+/// Exponential approximation for `exp(x)`.
+priv fn exp_f64(x: f64) -> f64 {
+    let clamped = if x < -50.0 { -50.0 } else if x > 50.0 { 50.0 } else { x }
+    let term = 1.0
+    let sum = 1.0
+    for i in 1..28u64 {
+        term = term * clamped / i.to_f64()
+        sum = sum + term
+    }
+    sum
+}
+
+priv fn pow_unit(base: f64, exp: f64) -> f64 {
+    if base <= 0.0 {
+        0.0
+    } else if base >= 1.0 {
+        1.0
+    } else {
+        exp_f64(exp * ln_f64(base))
+    }
+}
+
+priv fn build_gamma_lut(gamma: f64) -> Vec<i32> {
+    let lut: Vec<i32> = Vec.with_capacity<i32>(256u64)
+    let g = if gamma <= 0.0 || gamma != gamma { 2.2 } else { gamma }
+    for i in 0..256u64 {
+        let v = pow_unit(i.to_f64() / 255.0, g) * 255.0 + 0.5
+        lut.push(clamp_i32(v.to_i32(), 0i32, 255i32))
+    }
+    lut
+}
+
+priv fn nearest_rgb_gamma(colors: [Rgb], r: u8, g: u8, b: u8, skip_idx: Option<u8>, glut: [i32]) -> u64 {
+    let lr = glut[r.to_u64()].to_i64()
+    let lg = glut[g.to_u64()].to_i64()
+    let lb = glut[b.to_u64()].to_i64()
+    let best_idx: u64 = 0u64
+    let best_dist: i64 = 1_000_000_000i64
+    for i in 0..colors.len() {
+        if skip_idx is .Some(sk) {
+            if i.to_u8() == sk {
+                continue
+            }
+        }
+        let c = colors[i]
+        let dr = glut[c.r.to_u64()].to_i64() - lr
+        let dg = glut[c.g.to_u64()].to_i64() - lg
+        let db = glut[c.b.to_u64()].to_i64() - lb
+        let d = dr * dr + dg * dg + db * db
+        if d < best_dist {
+            best_dist = d
+            best_idx = i
+            if d == 0i64 {
+                break
+            }
+        }
+    }
+    best_idx
+}
+
+/// Returns a built-in `gifsicle` colormap (`"web"`, `"gray"`, or `"bw"`).
+pub fn builtin_colormap(name: str) -> Option<ColorTable> {
+    if name == "web" {
+        let cols: Vec<Rgb> = Vec.with_capacity<Rgb>(216u64)
+        let steps: [u8; 6] = [0u8, 51u8, 102u8, 153u8, 204u8, 255u8]
+        for r in steps {
+            for g in steps {
+                for b in steps {
+                    cols.push(Rgb { r, g, b })
+                }
+            }
+        }
+        .Some(ColorTable { colors: cols })
+    } else if name == "gray" {
+        let cols: Vec<Rgb> = Vec.with_capacity<Rgb>(256u64)
+        for i in 0..256u64 {
+            let v = i.to_u8()
+            cols.push(Rgb { r: v, g: v, b: v })
+        }
+        .Some(ColorTable { colors: cols })
+    } else if name == "bw" {
+        .Some(ColorTable {
+            colors: [
+                Rgb { r: 0u8, g: 0u8, b: 0u8 },
+                Rgb { r: 255u8, g: 255u8, b: 255u8 },
+            ],
+        })
+    } else {
+        .None
+    }
+}
+
+/// Maps all frames of `gif` onto `cmap`.
+/// When `exact` is false, trims the output GCT to only the colors actually used.
+pub fn apply_use_colormap(
+    gif: GifFile,
+    cmap: ColorTable,
+    exact: bool,
+    dither: bool,
+    gamma: f64,
+) -> GifFile fails { GifError } {
+    if gif.frames.is_empty() {
+        return build_result_gif(gif, move .Some(clone_color_table(cmap)), move [])
+    }
+    let sw = gif.screen.width.to_u64()
+    let sh = gif.screen.height.to_u64()
+    let rendered = render_rgba_frames(gif)?
+    let any_trans = false
+    for rf in rendered {
+        if has_transparent_pixel(rf.pixels.view_of()) {
+            any_trans = true
+            break
+        }
+    }
+
+    let glut = build_gamma_lut(gamma)
+    let use_gamma = gamma != 1.0 && gamma > 0.0 && gamma == gamma
+    let src_cols = cmap.colors.view_of()
+
+    // Map each frame to cmap indices (with optional gamma-aware distance / Floyd-Steinberg)
+    let mapped_frames: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(rendered.len())
+    let used: Vec<bool> = Vec.filled<bool>(src_cols.len(), false)
+    for rf in rendered {
+        let idx = if dither {
+            map_and_dither(rf.pixels.view_of(), sw, sh, cmap, true, .None)
+        } else {
+            let n = sw * sh
+            let buf: Vec<u8> = Vec.filled<u8>(n, 0u8)
+            for i in 0..n {
+                let px = rf.pixels[i]
+                if px == TRANSPARENT_PX {
+                    buf[i] = 0u8
+                } else {
+                    let r = rgb_r(px).to_u8()
+                    let g = rgb_g(px).to_u8()
+                    let b = rgb_b(px).to_u8()
+                    let best = if use_gamma {
+                        nearest_rgb_gamma(src_cols, r, g, b, .None, glut.view_of())
+                    } else {
+                        nearest_rgb(src_cols, r, g, b, .None)
+                    }
+                    buf[i] = best.to_u8()
+                }
+            }
+            buf
+        }
+        for i in 0..(sw * sh) {
+            if rf.pixels[i] != TRANSPARENT_PX {
+                let bi = idx[i].to_u64()
+                if bi < used.len() { used[bi] = true }
+            }
+        }
+        mapped_frames.push(idx)
+    }
+
+    let out_colors: Vec<Rgb> = Vec.with_capacity<Rgb>(256u64)
+    let remap: Vec<u8> = Vec.filled<u8>(src_cols.len(), 0u8)
+    let trans_idx: Option<u8> = .None
+
+    if exact {
+        for i in 0..src_cols.len() {
+            out_colors.push(src_cols[i])
+            remap[i] = i.to_u8()
+        }
+        if any_trans {
+            let free: Option<u8> = loop (k: u64 = 0u64) {
+                if k >= used.len() { break .None }
+                if !used[k] { break .Some(k.to_u8()) }
+                continue(k + 1u64)
+            }
+            trans_idx = match free {
+                .Some(fi) => .Some(fi),
+                .None => {
+                    if out_colors.len() < 256u64 {
+                        let ti = out_colors.len().to_u8()
+                        out_colors.push(Rgb { r: 0u8, g: 0u8, b: 0u8 })
+                        .Some(ti)
+                    } else {
+                        .Some(0u8)
+                    }
+                },
+            }
+        }
+    } else {
+        for i in 0..src_cols.len() {
+            if used[i] {
+                remap[i] = out_colors.len().to_u8()
+                out_colors.push(src_cols[i])
+            }
+        }
+        if any_trans {
+            if out_colors.len() >= 256u64 {
+                trans_idx = .Some(255u8)
+            } else {
+                let ti = out_colors.len().to_u8()
+                out_colors.push(Rgb { r: 0u8, g: 0u8, b: 0u8 })
+                trans_idx = .Some(ti)
+            }
+        }
+    }
+    if out_colors.len() < 2u64 {
+        out_colors.reserve(2u64 - out_colors.len())
+        while out_colors.len() < 2u64 {
+            out_colors.push(Rgb { r: 0u8, g: 0u8, b: 0u8 })
+        }
+    }
+
+    let out_gct = ColorTable { colors: out_colors }
+    let out_gct_len = out_gct.len()
+    let min_cs = min_code_size_for_colors(out_gct_len)
+    let enc_scratch = LzwEncodeScratch.new()
+    let out_frames: Vec<Frame> = Vec.with_capacity<Frame>(rendered.len())
+
+    for fi in 0..rendered.len() {
+        let rf = rendered[fi]
+        let ht = has_transparent_pixel(rf.pixels.view_of())
+        let ti_opt: Option<u8> = if ht { trans_idx } else { .None }
+        let ti_u8 = ti_opt ?? 0u8
+        let src_idx = mapped_frames[fi].view_of()
+        let final_idx: Vec<u8> = Vec.filled<u8>(sw * sh, 0u8)
+        for p in 0..(sw * sh) {
+            if rf.pixels[p] == TRANSPARENT_PX {
+                final_idx[p] = ti_u8
+            } else {
+                let bi = src_idx[p].to_u64()
+                final_idx[p] = if bi < remap.len() { remap[bi] } else { 0u8 }
+            }
+        }
+        let raw_sub = lzw_encode_sub_blocks_reuse(min_cs, final_idx.view_of(), mut enc_scratch)?
+        out_frames.push(make_frame(
+            0u16, 0u16, gif.screen.width, gif.screen.height, false, false,
+            .None,
+            make_gce_opt(rf.delay_cs, if ht { 2u8 } else { 0u8 }, rf.user_input, ti_opt),
+            rf.leading_extensions.view_of(),
+            min_cs, move raw_sub,
+        ))
+    }
+
+    let res = build_result_gif(gif, move .Some(out_gct), move out_frames)
+    if res.screen.bg_color_index.to_u64() >= out_gct_len {
+        res.screen.bg_color_index = 0u8
+    }
+    res
+}
+
+/// Re-encodes a single frame to toggle interlacing on or off when needed.
+pub fn set_frame_interlaced(mut frame: Frame, want_interlaced: bool) fails { GifError } {
+    if frame.interlaced == want_interlaced {
+        return
+    }
+    let fw = frame.width.to_u64()
+    let fh = frame.height.to_u64()
+    let total = fw * fh
+    if total == 0u64 {
+        frame.interlaced = want_interlaced
+        return
+    }
+    let dec_scratch = LzwDecodeScratch.new()
+    let enc_scratch = LzwEncodeScratch.new()
+    let dec_out: Vec<u8> = Vec.filled<u8>(total, 0u8)
+    let decoded = lzw_decode_raw_into(frame.image_data.lzw_min_code_size, frame.image_data.raw_sub_blocks.view_of(), total, mut dec_scratch, mut dec_out)?
+    if decoded < total {
+        for i in decoded..total {
+            dec_out[i] = 0u8
+        }
+    }
+    let reordered: Vec<u8> = if want_interlaced {
+        interlace(fw, fh, dec_out.view_of()[0..total])
+    } else {
+        deinterlace(fw, fh, dec_out.view_of()[0..total])
+    }
+    let new_sub = lzw_encode_sub_blocks_reuse(frame.image_data.lzw_min_code_size, reordered.view_of(), mut enc_scratch)?
+    frame.interlaced = want_interlaced
+    frame.image_data.raw_sub_blocks = new_sub
+}
+
+test "quantize_colors median-cut reduces colors within limit" {
+    let pixels: Vec<u32> = Vec.with_capacity<u32>(512)
+    for i in 0..512u32 {
+        let r = (i % 16u32) * 16u32
+        let g = ((i / 16u32) % 16u32) * 16u32
+        let b = (i / 256u32) * 200u32
+        pixels.push(pack_rgb(Rgb { r: r.to_u8(), g: g.to_u8(), b: b.to_u8() }))
+    }
+    let ct = quantize_colors(pixels.view_of(), 8u64, .MedianCut)
+    assert ct.len() == 8u64
+    let ct_div = quantize_colors(pixels.view_of(), 8u64, .Diversity)
+    assert ct_div.len() == 8u64
+    let ct_bd = quantize_colors(pixels.view_of(), 8u64, .BlendDiversity)
+    assert ct_bd.len() == 8u64
+}
+
+test "map_and_dither preserves transparency and produces valid indices" {
+    let ct = ColorTable {
+        colors: [
+            Rgb { r: 0u8, g: 0u8, b: 0u8 },
+            Rgb { r: 255u8, g: 255u8, b: 255u8 },
+            Rgb { r: 0u8, g: 0u8, b: 0u8 }, // transparent slot 2
+        ],
+    }
+    let pixels: Vec<u32> = [
+        pack_rgb(Rgb { r: 120u8, g: 120u8, b: 120u8 }),
+        TRANSPARENT_PX,
+        pack_rgb(Rgb { r: 130u8, g: 130u8, b: 130u8 }),
+        pack_rgb(Rgb { r: 200u8, g: 200u8, b: 200u8 }),
+    ]
+    let idx = map_and_dither(pixels.view_of(), 2u64, 2u64, ct, true, .Some(2u8))
+    assert idx.len() == 4u64
+    assert idx[1] == 2u8
+    assert idx[0] != 2u8
+    assert idx[2] != 2u8
+    assert idx[3] != 2u8
+}
+
+test "lossy_encode_sub_blocks shrinks noisy gradient monotonically" {
+    let w = 64u64
+    let h = 32u64
+    let cols: Vec<Rgb> = Vec.with_capacity<Rgb>(64)
+    for i in 0..64u64 {
+        cols.push(Rgb { r: (i * 4u64).to_u8(), g: (i * 4u64).to_u8(), b: (i * 4u64).to_u8() })
+    }
+    let ct = ColorTable { colors: cols }
+    let pixels: Vec<u32> = Vec.with_capacity<u32>(w * h)
+    let seed: u64 = 1234567u64
+    for y in 0..h {
+        for x in 0..w {
+            seed = (seed * 1103515245u64 + 12345u64) & 0x7FFFFFFFu64
+            let noise = (seed >> 16) % 13u64
+            let base = (x * 48u64) / w + (y * 12u64) / h
+            let idx = if base + noise > 63u64 { 63u64 } else { base + noise }
+            let v = (idx * 4u64).to_u8()
+            pixels.push(pack_rgb(Rgb { r: v, g: v, b: v }))
+        }
+    }
+    let s = LzwEncodeScratch.new()
+    let b0 = lossy_encode_sub_blocks(pixels.view_of(), w, h, ct, .None, 0u64, mut s)?
+    let b40 = lossy_encode_sub_blocks(pixels.view_of(), w, h, ct, .None, 40u64, mut s)?
+    let b120 = lossy_encode_sub_blocks(pixels.view_of(), w, h, ct, .None, 120u64, mut s)?
+    assert b40.len() < b0.len()
+    assert b120.len() < b40.len()
+}

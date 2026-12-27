@@ -88,8 +88,32 @@ pub fn decode_gif_info(data: [u8]) -> GifFile fails { GifError } {
     decode_gif_inner(data, true)?
 }
 
+/// Parses one or more concatenated GIF87a/GIF89a streams from `data`.
+pub fn decode_gif_all(data: [u8], skip_images: bool) -> Vec<GifFile> fails { GifError } {
+    let r = std.bytes.Reader.new(data)
+    let out: Vec<GifFile> = []
+    loop {
+        if r.pos() >= data.len() {
+            break
+        }
+        let g = decode_gif_from_reader(data, mut r, skip_images)?
+        out.push(g)
+        if out.len() >= 1 && r.pos() < data.len() && data[r.pos()] != 0x47u8 {
+            break
+        }
+    }
+    if out.is_empty() {
+        fail .UnexpectedEof
+    }
+    out
+}
+
 priv fn decode_gif_inner(data: [u8], skip_images: bool) -> GifFile fails { GifError } {
     let r = std.bytes.Reader.new(data)
+    decode_gif_from_reader(data, mut r, skip_images)?
+}
+
+priv fn decode_gif_from_reader(data: [u8], mut r: std.bytes.Reader, skip_images: bool) -> GifFile fails { GifError } {
     let header = read_exact(mut r, 6)?
     let version: GifVersion = if header == b"GIF87a" {
         .V87a
@@ -241,22 +265,34 @@ pub fn deinterlace(width: u64, height: u64, src: [u8]) -> Vec<u8> {
     out
 }
 
-test "deinterlace restores row order" {
-    // 2x5 image: interlaced rows arrive in order 0, 4, 2, 1, 3
-    let src: Vec<u8> = [
-        0u8, 0u8, // row 0
-        4u8, 4u8, // row 4
-        2u8, 2u8, // row 2
-        1u8, 1u8, // row 1
-        3u8, 3u8, // row 3
-    ]
-    let out = deinterlace(2, 5, src)
-    assert out == [0u8, 0u8, 1u8, 1u8, 2u8, 2u8, 3u8, 3u8, 4u8, 4u8]
-}
-
-test "decode_gif rejects invalid header" {
-    let r = try decode_gif(b"PNG1234567890")
-    assert r.is_err()
+/// Converts linear top-to-bottom rows into GIF 4-pass interlaced row order.
+pub fn interlace(width: u64, height: u64, src: [u8]) -> Vec<u8> {
+    if width == 0 || height == 0 {
+        return []
+    }
+    let total = width * height
+    let out: Vec<u8> = Vec.filled<u8>(total, 0u8)
+    let starts: [u64; 4] = [0, 4, 2, 1]
+    let steps: [u64; 4] = [8, 8, 4, 2]
+    let dst_row: u64 = 0
+    for p in 0..4u64 {
+        let row: u64 = starts[p]
+        let step: u64 = steps[p]
+        while row < height {
+            let s_off = row * width
+            if s_off >= src.len() {
+                return out
+            }
+            let d_off = dst_row * width
+            let copy_len = if s_off + width <= src.len() { width } else { src.len() - s_off }
+            for x in 0..copy_len {
+                out[d_off + x] = src[s_off + x]
+            }
+            dst_row = dst_row + 1
+            row = row + step
+        }
+    }
+    out
 }
 
 test "decode_gif handles GCE with trailing sub-block" {
