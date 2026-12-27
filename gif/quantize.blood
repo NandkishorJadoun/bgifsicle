@@ -121,7 +121,16 @@ priv fn box_split_axis(uniq: [u32], order: [u64], start: u64, end: u64) -> (u8, 
     }
 }
 
-priv fn bucket_sort_box(uniq: [u32], mut order: Vec<u64>, start: u64, end: u64, ch: u8) {
+priv fn bucket_sort_box(
+    uniq: [u32],
+    mut order: Vec<u64>,
+    start: u64,
+    end: u64,
+    ch: u8,
+    mut hist: Vec<u64>,
+    mut offsets: Vec<u64>,
+    mut tmp: Vec<u64>,
+) {
     let n = end - start
     if n <= 16u64 {
         let i = 1u64
@@ -143,18 +152,18 @@ priv fn bucket_sort_box(uniq: [u32], mut order: Vec<u64>, start: u64, end: u64, 
         }
         return
     }
-    let hist: Vec<u64> = Vec.filled<u64>(256u64, 0u64)
+    for b in 0..256u64 {
+        hist[b] = 0u64
+    }
     for i in start..end {
         let v = channel_val(uniq[order[i]], ch).to_u64()
         hist[v] = hist[v] + 1u64
     }
-    let offsets: Vec<u64> = Vec.filled<u64>(256u64, 0u64)
     let acc: u64 = 0u64
     for b in 0..256u64 {
         offsets[b] = acc
         acc = acc + hist[b]
     }
-    let tmp: Vec<u64> = Vec.filled<u64>(n, 0u64)
     for i in start..end {
         let idx = order[i]
         let v = channel_val(uniq[idx], ch).to_u64()
@@ -208,24 +217,33 @@ priv fn quantize_median_cut(uniq: [u32], counts: [u64], max_colors: u64) -> Vec<
     for i in 0..n {
         order.push(i)
     }
+    let hist: Vec<u64> = Vec.filled<u64>(256u64, 0u64)
+    let offsets: Vec<u64> = Vec.filled<u64>(256u64, 0u64)
+    let tmp: Vec<u64> = Vec.filled<u64>(n, 0u64)
+
     let boxes: Vec<ColorBox> = Vec.with_capacity<ColorBox>(max_colors)
+    let box_ch: Vec<u8> = Vec.with_capacity<u8>(max_colors)
+    let box_rng: Vec<i64> = Vec.with_capacity<i64>(max_colors)
     boxes.push(ColorBox { start: 0u64, end: n })
+    if n >= 2u64 {
+        let (ch0, rng0) = box_split_axis(uniq, order.view_of(), 0u64, n)
+        box_ch.push(ch0)
+        box_rng.push(rng0.to_i64())
+    } else {
+        box_ch.push(0u8)
+        box_rng.push(-1i64)
+    }
 
     while boxes.len() < max_colors {
         let best_bi: Option<u64> = .None
         let best_score: i64 = -1i64
         let best_ch: u8 = 0u8
         for bi in 0..boxes.len() {
-            let bx = boxes[bi]
-            if bx.end - bx.start < 2u64 {
-                continue
-            }
-            let (ch, rng) = box_split_axis(uniq, order.view_of(), bx.start, bx.end)
-            let score = rng.to_i64()
+            let score = box_rng[bi]
             if score > best_score {
                 best_score = score
                 best_bi = .Some(bi)
-                best_ch = ch
+                best_ch = box_ch[bi]
             }
         }
         let .Some(bi) = best_bi else { break }
@@ -233,7 +251,7 @@ priv fn quantize_median_cut(uniq: [u32], counts: [u64], max_colors: u64) -> Vec<
             break
         }
         let bx = boxes[bi]
-        bucket_sort_box(uniq, mut order, bx.start, bx.end, best_ch)
+        bucket_sort_box(uniq, mut order, bx.start, bx.end, best_ch, mut hist, mut offsets, mut tmp)
 
         // Weighted median split by pixel count
         let total: u64 = 0u64
@@ -251,7 +269,23 @@ priv fn quantize_median_cut(uniq: [u32], counts: [u64], max_colors: u64) -> Vec<
             }
         }
         boxes[bi] = ColorBox { start: bx.start, end: mid }
+        if mid - bx.start >= 2u64 {
+            let (c1, r1) = box_split_axis(uniq, order.view_of(), bx.start, mid)
+            box_ch[bi] = c1
+            box_rng[bi] = r1.to_i64()
+        } else {
+            box_ch[bi] = 0u8
+            box_rng[bi] = -1i64
+        }
         boxes.push(ColorBox { start: mid, end: bx.end })
+        if bx.end - mid >= 2u64 {
+            let (c2, r2) = box_split_axis(uniq, order.view_of(), mid, bx.end)
+            box_ch.push(c2)
+            box_rng.push(r2.to_i64())
+        } else {
+            box_ch.push(0u8)
+            box_rng.push(-1i64)
+        }
     }
 
     let out: Vec<Rgb> = Vec.with_capacity<Rgb>(boxes.len())
@@ -570,13 +604,16 @@ priv fn reduce_gif_colors_indexed(gif: GifFile, target_colors: u64, dither: bool
     }
 
     // Pass 1: count color frequencies directly from decoded frame sub-rects (supports GCT & LCT)
+    let gct_counts: Vec<u64> = Vec.filled<u64>(256u64, 0u64)
+    let gct_used = false
     for frame in gif.frames {
-        let ct = match active_color_table(frame, gif.screen.global_color_table) {
-            .Some(c) => c,
-            .None => fail .NoColorTable,
+        let ct_len: u64 = match frame.local_color_table {
+            .Some(lct) => lct.colors.len(),
+            .None => match gif.screen.global_color_table {
+                .Some(gct) => gct.colors.len(),
+                .None => fail .NoColorTable,
+            },
         }
-        let cols = ct.colors.view_of()
-        let ct_len = cols.len()
         let gce = gce_or_default(frame.gce, 0u8)
         let fw = frame.width.to_u64()
         let fh = frame.height.to_u64()
@@ -595,31 +632,54 @@ priv fn reduce_gif_colors_indexed(gif: GifFile, target_colors: u64, dither: bool
             dec_out.view_of()[0..total]
         }
         let ti_u16: u16 = match gce.transparent_index { .Some(t) => t.to_u16(), .None => 0xFFFFu16 }
-        for i in 0..ct_len {
-            counts_by_idx[i] = 0u64
-        }
-        if gce.transparent_index.is_none() && ct_len == 256u64 {
-            for p in 0..total {
-                let bu = idx[p].to_u64()
-                counts_by_idx[bu] = counts_by_idx[bu] + 1u64
+        if frame.local_color_table is .Some(lct) {
+            let lcols = lct.colors.view_of()
+            for i in 0..ct_len {
+                counts_by_idx[i] = 0u64
             }
-        } else {
-            for p in 0..total {
-                let b = idx[p]
-                if b.to_u16() == ti_u16 {
-                    any_trans = true
-                } else {
-                    let bu = b.to_u64()
-                    if bu < ct_len {
-                        counts_by_idx[bu] = counts_by_idx[bu] + 1u64
+            if gce.transparent_index.is_none() && ct_len == 256u64 {
+                for p in 0..total {
+                    let bu = idx[p].to_u64()
+                    counts_by_idx[bu] = counts_by_idx[bu] + 1u64
+                }
+            } else {
+                for p in 0..total {
+                    let b = idx[p]
+                    if b.to_u16() == ti_u16 {
+                        any_trans = true
+                    } else {
+                        let bu = b.to_u64()
+                        if bu < ct_len {
+                            counts_by_idx[bu] = counts_by_idx[bu] + 1u64
+                        }
                     }
                 }
             }
-        }
-        for i in 0..ct_len {
-            let c = counts_by_idx[i]
-            if c > 0u64 {
-                add_weighted_color_into(pack_rgb(cols[i]), c, mut uniq, mut counts, mut ht_keys, mut ht_vals)
+            for i in 0..ct_len {
+                let c = counts_by_idx[i]
+                if c > 0u64 {
+                    add_weighted_color_into(pack_rgb(lcols[i]), c, mut uniq, mut counts, mut ht_keys, mut ht_vals)
+                }
+            }
+        } else {
+            gct_used = true
+            if gce.transparent_index.is_none() && ct_len == 256u64 {
+                for p in 0..total {
+                    let bu = idx[p].to_u64()
+                    gct_counts[bu] = gct_counts[bu] + 1u64
+                }
+            } else {
+                for p in 0..total {
+                    let b = idx[p]
+                    if b.to_u16() == ti_u16 {
+                        any_trans = true
+                    } else {
+                        let bu = b.to_u64()
+                        if bu < ct_len {
+                            gct_counts[bu] = gct_counts[bu] + 1u64
+                        }
+                    }
+                }
             }
         }
         if use_cache {
@@ -627,6 +687,17 @@ priv fn reduce_gif_colors_indexed(gif: GifFile, target_colors: u64, dither: bool
                 cached_frames.push(inter)
             } else {
                 cached_frames.push(frame_buf)
+            }
+        }
+    }
+    if gct_used {
+        if gif.screen.global_color_table is .Some(gct) {
+            let gcols = gct.colors.view_of()
+            for i in 0..gcols.len() {
+                let c = gct_counts[i]
+                if c > 0u64 {
+                    add_weighted_color_into(pack_rgb(gcols[i]), c, mut uniq, mut counts, mut ht_keys, mut ht_vals)
+                }
             }
         }
     }
@@ -793,6 +864,35 @@ priv fn reduce_gif_colors_indexed(gif: GifFile, target_colors: u64, dither: bool
                 .None => gct_remap.view_of(),
             }
             let ct_len = remap_slice.len()
+            if use_cache && !dither {
+                let cbuf = cached_frames[fi]
+                if gce.transparent_index.is_none() && ct_len == 256u64 {
+                    for p in 0..total {
+                        cbuf[p] = remap_slice[cbuf[p].to_u64()]
+                    }
+                } else {
+                    for p in 0..total {
+                        let b = cbuf[p]
+                        if b.to_u16() == ti_u16 {
+                            f_has_trans = true
+                            cbuf[p] = ti_out_u8
+                        } else {
+                            let bu = b.to_u64()
+                            cbuf[p] = if bu < ct_len { remap_slice[bu] } else { 0u8 }
+                        }
+                    }
+                }
+                let ti_opt: Option<u8> = if f_has_trans { trans_idx } else { .None }
+                let raw_sub = lzw_encode_sub_blocks_reuse(min_cs, cbuf.view_of()[0..total], mut enc_scratch)?
+                out_frames.push(make_frame(
+                    frame.left, frame.top, frame.width, frame.height, false, false,
+                    .None,
+                    make_gce_opt(gce.delay_cs, gce.disposal, gce.user_input, ti_opt),
+                    frame.leading_extensions.view_of(),
+                    min_cs, move raw_sub,
+                ))
+                continue
+            }
             if gce.transparent_index.is_none() && ct_len == 256u64 {
                 if mapped.len() < total {
                     mapped = Vec.filled<u8>(total, 0u8)
