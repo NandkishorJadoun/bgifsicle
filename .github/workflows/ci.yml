@@ -65,11 +65,11 @@ jobs:
 
       - name: Release build & binary size check
         run: |
-          blood build --release
+          blood build --release --opt z
           bytes="$(stat -c%s ./bgifsicle)"
-          echo "bgifsicle release binary size: ${bytes} bytes"
-          if [ "$bytes" -gt 614400 ]; then
-            echo "error: release binary exceeded 600 KiB budget (${bytes} bytes)" >&2
+          echo "bgifsicle release (--opt z) binary size: ${bytes} bytes"
+          if [ "$bytes" -gt 294912 ]; then
+            echo "error: release binary exceeded 288 KiB budget (${bytes} bytes)" >&2
             exit 1
           fi
 

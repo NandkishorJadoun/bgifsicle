@@ -1,11 +1,10 @@
 namespace bgifsicle.cli
 
-@derive(Show)
 pub struct CliError {
     pub msg: str
 }
 
-@derive(Eq, Show)
+@derive(Eq)
 pub enum FrameSpec {
     Index(i64),
     Range { start: Option<i64>, end: Option<i64> },
@@ -25,14 +24,14 @@ pub enum FrameAction {
     Replace { targets: Vec<FrameSpec>, inputs: Vec<InputSpec> },
 }
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq)
 pub enum Mode {
     Merge,
     Batch,
     Explode,
 }
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq)
 pub enum ColorSpec {
     Index(u8),
     Rgb { r: u8, g: u8, b: u8 },
@@ -98,64 +97,139 @@ pub fn Options.default() -> Options {
     }
 }
 
+priv fn cli_err(a: str, b: str) -> CliError {
+    let s = a.clone()
+    s.push(b)
+    CliError { msg: s }
+}
+
+priv fn find_byte(s: str, target: u8, start: u64) -> Option<u64> {
+    let n = s.len()
+    let i = start
+    while i < n {
+        if s.byte(i) == target {
+            return .Some(i)
+        }
+        i = i + 1
+    }
+    .None
+}
+
+priv fn parse_u64_ascii(s: str) -> Option<u64> {
+    let n = s.len()
+    if n == 0 {
+        return .None
+    }
+    let acc: u64 = 0
+    for i in 0..n {
+        let b = s.byte(i)
+        if b < 0x30u8 || b > 0x39u8 {
+            return .None
+        }
+        let d = (b - 0x30u8).to_u64()
+        if acc > (18446744073709551615u64 - d) / 10u64 {
+            return .None
+        }
+        acc = acc * 10u64 + d
+    }
+    .Some(acc)
+}
+
+priv fn parse_i64_ascii(s: str) -> Option<i64> {
+    if s.is_empty() {
+        return .None
+    }
+    if s.byte(0) == 0x2Du8 {
+        if s.len() == 1 {
+            return .None
+        }
+        let mag = parse_u64_ascii(s[1..s.len()])?
+        if mag > 9223372036854775808u64 {
+            return .None
+        }
+        if mag == 9223372036854775808u64 {
+            .Some(-9223372036854775808i64)
+        } else {
+            .Some(-(mag.to_i64()))
+        }
+    } else {
+        let mag = parse_u64_ascii(s)?
+        if mag > 9223372036854775807u64 {
+            return .None
+        }
+        .Some(mag.to_i64())
+    }
+}
+
+priv fn parse_bounded_u64(s: str, max_val: u64, label: str) -> u64 fails { CliError } {
+    match parse_u64_ascii(s) {
+        .Some(v) if v <= max_val => v,
+        _ => {
+            let msg = "invalid "
+            msg.push(label)
+            msg.push(": ")
+            msg.push(s)
+            fail CliError { msg }
+        },
+    }
+}
+
+priv fn parse_i64_strict(s: str) -> i64 fails { CliError } {
+    match parse_i64_ascii(s) {
+        .Some(v) => v,
+        .None => fail cli_err("invalid integer: ", s),
+    }
+}
+
 priv fn set_optimize(mut opts: Options, mode: bgifsicle.gif.OptimizeMode) fails { CliError } {
     if mode == .None {
         opts.optimize = .None
         return
     }
-    if opts.optimize == .Unoptimize && mode != .Unoptimize {
-        fail CliError { msg: "conflicting options: cannot combine --unoptimize (-U) with optimization (-O)" }
-    }
-    if mode == .Unoptimize && opts.optimize != .None && opts.optimize != .Unoptimize {
-        fail CliError { msg: "conflicting options: cannot combine --unoptimize (-U) with optimization (-O)" }
+    let conflict = (opts.optimize == .Unoptimize && mode != .Unoptimize)
+        || (mode == .Unoptimize && opts.optimize != .None && opts.optimize != .Unoptimize)
+    if conflict {
+        fail CliError { msg: "cannot mix -U/-O" }
     }
     opts.optimize = mode
 }
 
-priv fn parse_optimize_level(s: str) -> bgifsicle.gif.OptimizeMode fails { CliError } {
-    if s == "1" {
-        .Level1
-    } else if s == "0" {
-        .None
-    } else if s == "2" {
-        .Level2
-    } else if s == "3" {
-        .Level3
+priv fn apply_optimize_arg(mut opts: Options, val: str) fails { CliError } {
+    if val == "keep-empty" {
+        opts.keep_empty = true
+    } else if val == "no-keep-empty" {
+        opts.keep_empty = false
+    } else if val == "0" {
+        set_optimize(mut opts, .None)?
+    } else if val == "1" {
+        set_optimize(mut opts, .Level1)?
+    } else if val == "2" {
+        set_optimize(mut opts, .Level2)?
+    } else if val == "3" {
+        set_optimize(mut opts, .Level3)?
     } else {
-        fail CliError { msg: "invalid optimization level '$s' (expected 0, 1, 2, or 3)" }
+        fail cli_err("invalid optimization: ", val)
     }
 }
 
 priv fn set_mode(mut opts: Options, mode: Mode) fails { CliError } {
     if opts.mode is .Some(existing) {
         if existing != mode {
-            fail CliError { msg: "conflicting mode options (specify at most one of --merge, --batch, --explode)" }
+            fail CliError { msg: "conflicting modes" }
         }
     }
     opts.mode = .Some(mode)
 }
 
-priv fn parse_u8_strict(s: str, label: str) -> u8 fails { CliError } {
-    let v = try {
-        std.num.parse_u64(s)?
-    } catch {
-        _ => fail CliError { msg: "invalid $label '$s'" },
-    }
-    if v > 255 {
-        fail CliError { msg: "$label '$s' out of range (0..255)" }
-    }
-    v.to_u8()
-}
-
-priv fn hex_digit(b: u8) -> u8 fails { CliError } {
+priv fn hex_val(b: u8) -> i32 {
     if b >= 0x30u8 && b <= 0x39u8 {
-        b - 0x30u8
+        (b - 0x30u8).to_i32()
     } else if b >= 0x61u8 && b <= 0x66u8 {
-        b - 0x61u8 + 10u8
+        (b - 0x61u8 + 10u8).to_i32()
     } else if b >= 0x41u8 && b <= 0x46u8 {
-        b - 0x41u8 + 10u8
+        (b - 0x41u8 + 10u8).to_i32()
     } else {
-        fail CliError { msg: "invalid hex digit in color specification" }
+        -1i32
     }
 }
 
@@ -169,173 +243,98 @@ pub fn parse_disposal(s: str) -> u8 fails { CliError } {
     } else if s == "previous" || s == "prev" {
         3u8
     } else {
-        let v = try {
-            std.num.parse_u64(s)?
-        } catch {
-            _ => fail CliError { msg: "invalid disposal method '$s'" },
-        }
-        if v > 7 {
-            fail CliError { msg: "disposal method '$s' out of range (0..7)" }
-        }
-        v.to_u8()
+        parse_bounded_u64(s, 7u64, "disposal")?.to_u8()
     }
 }
 
-pub fn parse_position(s: str) -> (u16, u16) fails { CliError } {
-    let comma_pos = try {
-        s.find(",")?
-    } catch {
-        std.NotFound => fail CliError { msg: "invalid position '$s' (expected X,Y)" },
-    }
-    let xs = s[0..comma_pos]
-    let ys = s[(comma_pos + 1)..s.len()]
-    let x = parse_u16_strict(xs, "position x")?
-    let y = parse_u16_strict(ys, "position y")?
-    (x, y)
-}
-
-pub fn parse_logical_screen(s: str) -> (u16, u16) fails { CliError } {
-    let sep_pos: u64 = loop (i: u64 = 0) {
-        if i >= s.len() {
-            fail CliError { msg: "invalid logical screen '$s' (expected WxH)" }
+priv fn parse_pair(s: str, sep1: u8, sep2: u8, label: str, l1: str, l2: str) -> (u16, u16) fails { CliError } {
+    let n = s.len()
+    let pos: u64 = loop (i: u64 = 0) {
+        if i >= n {
+            let msg = "invalid "
+            msg.push(label)
+            msg.push(": ")
+            msg.push(s)
+            fail CliError { msg }
         }
         let b = s.byte(i)
-        if b == 0x78u8 || b == 0x58u8 { // 'x' or 'X'
+        if b == sep1 || b == sep2 {
             break i
         }
         continue(i + 1)
     }
-    let ws = s[0..sep_pos]
-    let hs = s[(sep_pos + 1)..s.len()]
-    let w = parse_u16_strict(ws, "screen width")?
-    let h = parse_u16_strict(hs, "screen height")?
-    (w, h)
+    let a = parse_bounded_u64(s[0..pos], 65535u64, l1)?.to_u16()
+    let b = parse_bounded_u64(s[(pos + 1)..n], 65535u64, l2)?.to_u16()
+    (a, b)
+}
+
+pub fn parse_position(s: str) -> (u16, u16) fails { CliError } {
+    parse_pair(s, 0x2Cu8, 0x2Cu8, "position", "position x", "position y")?
+}
+
+pub fn parse_logical_screen(s: str) -> (u16, u16) fails { CliError } {
+    parse_pair(s, 0x78u8, 0x58u8, "logical screen", "screen width", "screen height")?
 }
 
 pub fn parse_color(s: str) -> ColorSpec fails { CliError } {
     if s.is_empty() {
-        fail CliError { msg: "empty color specification" }
+        fail CliError { msg: "empty color" }
     }
-    if s.starts_with("#") {
+    if s.byte(0) == 0x23u8 { // '#'
         let hex = s[1..s.len()]
-        if hex.len() == 3 {
-            let rn = hex_digit(hex.byte(0))?
-            let gn = hex_digit(hex.byte(1))?
-            let bn = hex_digit(hex.byte(2))?
-            .Rgb { r: (rn << 4) | rn, g: (gn << 4) | gn, b: (bn << 4) | bn }
-        } else if hex.len() == 6 {
-            let r = (hex_digit(hex.byte(0))? << 4) | hex_digit(hex.byte(1))?
-            let g = (hex_digit(hex.byte(2))? << 4) | hex_digit(hex.byte(3))?
-            let b = (hex_digit(hex.byte(4))? << 4) | hex_digit(hex.byte(5))?
-            .Rgb { r, g, b }
+        let hlen = hex.len()
+        if hlen != 3 && hlen != 6 {
+            fail cli_err("invalid hex color: ", s)
+        }
+        let vals: [u8; 6] = [0u8; 6]
+        for i in 0..hlen {
+            let d = hex_val(hex.byte(i))
+            if d < 0 {
+                fail cli_err("invalid hex color: ", s)
+            }
+            vals[i] = d.to_u8()
+        }
+        if hlen == 3 {
+            .Rgb { r: (vals[0] << 4) | vals[0], g: (vals[1] << 4) | vals[1], b: (vals[2] << 4) | vals[2] }
         } else {
-            fail CliError { msg: "invalid hex color '$s' (expected #RGB or #RRGGBB)" }
+            .Rgb { r: (vals[0] << 4) | vals[1], g: (vals[2] << 4) | vals[3], b: (vals[4] << 4) | vals[5] }
         }
     } else {
-        .Index(parse_u8_strict(s, "color index")?)
+        .Index(parse_bounded_u64(s, 255u64, "color index")?.to_u8())
     }
-}
-
-priv fn parse_i64_strict(s: str) -> i64 fails { CliError } {
-    if s.is_empty() {
-        fail CliError { msg: "expected integer" }
-    }
-    try {
-        std.num.parse_i64(s)?
-    } catch {
-        _ => fail CliError { msg: "invalid integer '$s'" },
-    }
-}
-
-priv fn parse_u16_strict(s: str, label: str) -> u16 fails { CliError } {
-    let v = try {
-        std.num.parse_u64(s)?
-    } catch {
-        _ => fail CliError { msg: "invalid $label '$s'" },
-    }
-    if v > 65535 {
-        fail CliError { msg: "$label '$s' out of range (0..65535)" }
-    }
-    v.to_u16()
 }
 
 /// Parses a gifsicle frame spec body (WITHOUT the leading `#`):
 /// `N`, `-N`, `A-B`, `A-`, `-B`, or a frame `name`.
 pub fn parse_frame_spec(spec: str) -> FrameSpec fails { CliError } {
-    if spec.is_empty() {
-        fail CliError { msg: "empty frame specification '#'" }
+    let len = spec.len()
+    if len == 0 {
+        fail CliError { msg: "empty frame spec '#'" }
     }
-    let first = spec.byte(0)
-    let looks_numeric = (first >= 0x30u8 && first <= 0x39u8) || first == 0x2Du8 // '0'..'9' or '-'
-    if !looks_numeric {
-        return .Name(spec.clone())
-    }
-    // Check if a numeric-looking spec actually contains non-digit/non-'-' chars (e.g. `#0foo`, `#-hero`)
-    let all_num = loop (k: u64 = 0) {
-        if k >= spec.len() {
-            break true
-        }
+    for k in 0..len {
         let b = spec.byte(k)
         if !((b >= 0x30u8 && b <= 0x39u8) || b == 0x2Du8) {
-            break false
+            return .Name(spec.clone())
         }
-        continue(k + 1)
     }
-    if !all_num {
-        return .Name(spec.clone())
-    }
-    // Look for a range separator `-` that isn't a leading negative sign.
-    // Cases:
-    //   "0"      -> Index(0)
-    //   "-1"     -> Index(-1)
-    //   "0-3"    -> Range(Some(0), Some(3))
-    //   "2-"     -> Range(Some(2), None)
-    //   "-3-"    -> Range(Some(-3), None)
-    //   "-3--1"  -> Range(Some(-3), Some(-1))
-    //   "--2"    -> Range(None, Some(-2))
-    let len = spec.len()
-    let sep_pos: Option<u64> = loop (i: u64 = 1) {
-        if i >= len {
-            break .None
-        }
-        if spec.byte(i) == 0x2Du8 { // '-'
-            break .Some(i)
-        }
-        continue(i + 1)
-    }
-
-    match sep_pos {
-        .None => {
-            let idx = parse_i64_strict(spec)?
-            .Index(idx)
-        },
+    match find_byte(spec, 0x2Du8, 1u64) {
+        .None => .Index(parse_i64_strict(spec)?),
         .Some(pos) => {
             let left = spec[0..pos]
             let right = spec[(pos + 1)..len]
             if left == "-" && right.is_empty() {
-                fail CliError { msg: "invalid frame specification '#$spec'" }
+                fail cli_err("invalid frame spec #", spec)
             }
-            let start: Option<i64> = if left.is_empty() {
-                .None
-            } else if left == "-" && !right.is_empty() {
-                // For "--N", left is "-", right must be unsigned digits only (reject "---2")
-                let neg = try {
-                    std.num.parse_u64(right)?
-                } catch {
-                    _ => fail CliError { msg: "invalid frame specification '#$spec'" },
+            if left == "-" {
+                match parse_u64_ascii(right) {
+                    .Some(neg) if neg <= 9223372036854775807u64 => {
+                        return .Range { start: .None, end: .Some(-(neg.to_i64())) }
+                    },
+                    _ => fail cli_err("invalid frame spec #", spec),
                 }
-                if neg > 9223372036854775807u64 {
-                    fail CliError { msg: "frame specification '#$spec' out of range" }
-                }
-                return .Range { start: .None, end: .Some(-(neg.to_i64())) }
-            } else {
-                .Some(parse_i64_strict(left)?)
             }
-            let end: Option<i64> = if right.is_empty() {
-                .None
-            } else {
-                .Some(parse_i64_strict(right)?)
-            }
+            let start: Option<i64> = if left.is_empty() { .None } else { .Some(parse_i64_strict(left)?) }
+            let end: Option<i64> = if right.is_empty() { .None } else { .Some(parse_i64_strict(right)?) }
             .Range { start, end }
         },
     }
@@ -345,17 +344,12 @@ priv fn parse_loopcount_val(s: str) -> bgifsicle.gif.LoopCount fails { CliError 
     if s.is_empty() || s == "forever" {
         return .Forever
     }
-    let n = parse_u16_strict(s, "loopcount")?
-    if n == 0 {
-        .Forever
-    } else {
-        .Count(n)
-    }
+    let n = parse_bounded_u64(s, 65535u64, "loopcount")?.to_u16()
+    if n == 0 { .Forever } else { .Count(n) }
 }
 
 priv fn add_frame_spec_to(mut list: Vec<InputSpec>, spec: FrameSpec, mut pending_name: Option<str>) {
     if list.is_empty() {
-        // Standalone `#spec` before any file applies to stdin
         list.push(InputSpec { path: "-", frame_specs: [spec.clone()], name: pending_name })
         pending_name = .None
     } else {
@@ -373,32 +367,22 @@ priv fn flush_action(
     if active_action == 0 {
         return
     }
+    let need_target = active_action == 1 || active_action == 3 || active_action == 4
+    let need_input = active_action == 2 || active_action == 3 || active_action == 4
+    if need_target && action_targets.is_empty() {
+        fail CliError { msg: "action needs target" }
+    }
+    if need_input && action_inputs.is_empty() {
+        fail CliError { msg: "action needs input" }
+    }
     if active_action == 1 {
-        if action_targets.is_empty() {
-            fail CliError { msg: "option '--delete' requires at least one frame specification" }
-        }
         opts.actions.push(.Delete(action_targets))
     } else if active_action == 2 {
-        if action_inputs.is_empty() {
-            fail CliError { msg: "option '--append' requires at least one input GIF" }
-        }
         opts.actions.push(.Append(action_inputs))
     } else if active_action == 3 {
-        if action_targets.is_empty() {
-            fail CliError { msg: "option '--insert-before' requires a target frame specification" }
-        }
-        if action_inputs.is_empty() {
-            fail CliError { msg: "option '--insert-before' requires at least one input GIF" }
-        }
         let target = action_targets[0].clone()
         opts.actions.push(.InsertBefore { target, inputs: action_inputs })
     } else if active_action == 4 {
-        if action_targets.is_empty() {
-            fail CliError { msg: "option '--replace' requires at least one target frame specification" }
-        }
-        if action_inputs.is_empty() {
-            fail CliError { msg: "option '--replace' requires at least one input GIF" }
-        }
         opts.actions.push(.Replace { targets: action_targets, inputs: action_inputs })
     }
     action_targets = []
@@ -406,15 +390,145 @@ priv fn flush_action(
     active_action = 0
 }
 
-priv fn take_short_arg(args: [str], i: u64, arg: str, j: u64, flag: str) -> (str, u64) fails { CliError } {
-    if j + 1 < arg.len() {
-        (arg[(j + 1)..arg.len()].clone(), i + 1)
-    } else {
-        if i + 1 >= args.len() {
-            fail CliError { msg: "option '-$flag' requires an argument" }
-        }
-        (args[i + 1].clone(), i + 2)
+priv fn apply_value_opt(key: u8, move val: str, mut opts: Options, mut pending_name: Option<str>) fails { CliError } {
+    if key == 0x6Fu8 { // o / output
+        opts.output_path = .Some(val)
+    } else if key == 0x64u8 { // d / delay
+        opts.delay_cs = .Some(parse_bounded_u64(val, 65535u64, "delay")?.to_u16())
+    } else if key == 0x44u8 { // D / disposal
+        opts.disposal = .Some(parse_disposal(val)?)
+    } else if key == 0x70u8 { // p / position
+        let (px, py) = parse_position(val)?
+        opts.position_x = .Some(px)
+        opts.position_y = .Some(py)
+    } else if key == 0x53u8 { // S / logical-screen
+        let (sw, sh) = parse_logical_screen(val)?
+        opts.screen_w = .Some(sw)
+        opts.screen_h = .Some(sh)
+    } else if key == 0x42u8 { // B / background
+        opts.set_background = true
+        opts.background = .Some(parse_color(val)?)
+    } else if key == 0x74u8 { // t / transparent
+        opts.set_transparent = true
+        opts.transparent = .Some(parse_color(val)?)
+    } else if key == 0x63u8 { // c / comment
+        opts.add_comments.push(val)
+    } else if key == 0x6Eu8 { // n / name
+        pending_name = .Some(val)
     }
+}
+
+priv fn action_code(name: str) -> i32 {
+    if name == "delete" { 1i32 }
+    else if name == "append" { 2i32 }
+    else if name == "insert-before" { 3i32 }
+    else if name == "replace" { 4i32 }
+    else if name == "done" { 0i32 }
+    else { -1i32 }
+}
+
+priv fn long_value_key(name: str) -> u8 {
+    if name == "output" { 0x6Fu8 }
+    else if name == "delay" { 0x64u8 }
+    else if name == "disposal" { 0x44u8 }
+    else if name == "position" { 0x70u8 }
+    else if name == "logical-screen" { 0x53u8 }
+    else if name == "background" { 0x42u8 }
+    else if name == "transparent" { 0x74u8 }
+    else if name == "comment" { 0x63u8 }
+    else if name == "name" { 0x6Eu8 }
+    else { 0u8 }
+}
+
+priv fn parse_long_flag(
+    arg: str,
+    args: [str],
+    i: u64,
+    mut opts: Options,
+    mut pending_name: Option<str>,
+    mut active_action: u8,
+    mut action_targets: Vec<FrameSpec>,
+    mut action_inputs: Vec<InputSpec>,
+) -> u64 fails { CliError } {
+    let eq_opt = find_byte(arg, 0x3Du8, 2u64)
+    let name = match eq_opt {
+        .Some(ep) => arg[2..ep],
+        .None => arg[2..arg.len()],
+    }
+    let val_opt: Option<str> = match eq_opt {
+        .Some(ep) => .Some(arg[(ep + 1)..arg.len()].clone()),
+        .None => .None,
+    }
+    let vk = long_value_key(name)
+    if vk != 0u8 {
+        let (v, ni) = match val_opt {
+            .Some(s) => (s, i + 1),
+            .None => {
+                if i + 1 >= args.len() {
+                    fail cli_err("missing arg: ", arg)
+                }
+                (args[i + 1].clone(), i + 2)
+            },
+        }
+        apply_value_opt(vk, move v, mut opts, mut pending_name)?
+        return ni
+    }
+    if name == "optimize" {
+        match val_opt {
+            .Some(v) => apply_optimize_arg(mut opts, v)?,
+            .None => set_optimize(mut opts, .Level1)?,
+        }
+    } else if name == "loopcount" {
+        opts.set_loop = true
+        opts.loop_count = match val_opt {
+            .Some(v) => parse_loopcount_val(v)?,
+            .None => .Forever,
+        }
+    } else if val_opt.is_some() {
+        fail cli_err("unknown option: ", arg)
+    } else if action_code(name) >= 0i32 {
+        flush_action(mut opts, mut active_action, mut action_targets, mut action_inputs)?
+        active_action = action_code(name).to_u8()
+    } else if name == "help" {
+        opts.show_help = true
+    } else if name == "version" {
+        opts.show_version = true
+    } else if name == "merge" {
+        set_mode(mut opts, .Merge)?
+    } else if name == "batch" {
+        set_mode(mut opts, .Batch)?
+    } else if name == "explode" {
+        set_mode(mut opts, .Explode)?
+    } else if name == "unoptimize" {
+        set_optimize(mut opts, .Unoptimize)?
+    } else if name == "no-optimize" {
+        set_optimize(mut opts, .None)?
+    } else if name == "conserve-memory" {
+        opts.conserve_memory = true
+    } else if name == "info" {
+        opts.info_count = opts.info_count + 1
+    } else if name == "no-info" {
+        opts.info_count = 0
+    } else if name == "no-comments" {
+        opts.clear_comments = true
+        opts.add_comments = []
+    } else if name == "no-extensions" {
+        opts.clear_extensions = true
+    } else if name == "no-names" {
+        opts.clear_names = true
+    } else if name == "no-loopcount" {
+        opts.set_loop = true
+        opts.loop_count = .None
+    } else if name == "no-background" {
+        opts.set_background = true
+        opts.background = .None
+    } else if name == "no-transparent" {
+        opts.set_transparent = true
+        opts.transparent = .None
+    } else {
+        fail cli_err("unknown option: ", arg)
+    }
+    i + 1
 }
 
 /// Parses command-line arguments (excluding argv[0]).
@@ -438,335 +552,77 @@ pub fn parse_args(args: [str]) -> Options fails { CliError } {
         }
 
         if !end_of_opts && arg.starts_with("--") {
-            if arg == "--help" {
-                opts.show_help = true
-                continue(i + 1)
-            } else if arg == "--version" {
-                opts.show_version = true
-                continue(i + 1)
-            } else if arg == "--merge" {
-                set_mode(mut opts, .Merge)?
-                continue(i + 1)
-            } else if arg == "--batch" {
-                set_mode(mut opts, .Batch)?
-                continue(i + 1)
-            } else if arg == "--explode" {
-                set_mode(mut opts, .Explode)?
-                continue(i + 1)
-            } else if arg == "--unoptimize" {
-                set_optimize(mut opts, .Unoptimize)?
-                continue(i + 1)
-            } else if arg == "--no-optimize" {
-                set_optimize(mut opts, .None)?
-                continue(i + 1)
-            } else if arg == "--optimize" {
-                set_optimize(mut opts, .Level1)?
-                continue(i + 1)
-            } else if arg.starts_with("--optimize=") {
-                let val = arg[11..arg.len()]
-                if val == "keep-empty" {
-                    opts.keep_empty = true
-                } else if val == "no-keep-empty" {
-                    opts.keep_empty = false
-                } else {
-                    set_optimize(mut opts, parse_optimize_level(val)?)?
-                }
-                continue(i + 1)
-            } else if arg == "--conserve-memory" {
-                opts.conserve_memory = true
-                continue(i + 1)
-            } else if arg == "--delete" {
-                flush_action(mut opts, mut active_action, mut action_targets, mut action_inputs)?
-                active_action = 1
-                continue(i + 1)
-            } else if arg == "--append" {
-                flush_action(mut opts, mut active_action, mut action_targets, mut action_inputs)?
-                active_action = 2
-                continue(i + 1)
-            } else if arg == "--insert-before" {
-                flush_action(mut opts, mut active_action, mut action_targets, mut action_inputs)?
-                active_action = 3
-                continue(i + 1)
-            } else if arg == "--replace" {
-                flush_action(mut opts, mut active_action, mut action_targets, mut action_inputs)?
-                active_action = 4
-                continue(i + 1)
-            } else if arg == "--done" {
-                flush_action(mut opts, mut active_action, mut action_targets, mut action_inputs)?
-                continue(i + 1)
-            } else if arg == "--name" {
-                if i + 1 >= args.len() {
-                    fail CliError { msg: "option '--name' requires an argument" }
-                }
-                pending_name = .Some(args[i + 1].clone())
-                continue(i + 2)
-            } else if arg.starts_with("--name=") {
-                pending_name = .Some(arg[7..arg.len()].clone())
-                continue(i + 1)
-            } else if arg == "--info" {
-                opts.info_count = opts.info_count + 1
-                continue(i + 1)
-            } else if arg == "--no-info" {
-                opts.info_count = 0
-                continue(i + 1)
-            } else if arg == "--no-comments" {
-                opts.clear_comments = true
-                opts.add_comments = []
-                continue(i + 1)
-            } else if arg == "--no-extensions" {
-                opts.clear_extensions = true
-                continue(i + 1)
-            } else if arg == "--no-names" {
-                opts.clear_names = true
-                continue(i + 1)
-            } else if arg == "--no-loopcount" {
-                opts.set_loop = true
-                opts.loop_count = .None
-                continue(i + 1)
-            } else if arg == "--no-background" {
-                opts.set_background = true
-                opts.background = .None
-                continue(i + 1)
-            } else if arg == "--no-transparent" {
-                opts.set_transparent = true
-                opts.transparent = .None
-                continue(i + 1)
-            } else if arg == "--output" {
-                if i + 1 >= args.len() {
-                    fail CliError { msg: "option '--output' requires an argument" }
-                }
-                opts.output_path = .Some(args[i + 1].clone())
-                continue(i + 2)
-            } else if arg.starts_with("--output=") {
-                opts.output_path = .Some(arg[9..arg.len()].clone())
-                continue(i + 1)
-            } else if arg == "--delay" {
-                if i + 1 >= args.len() {
-                    fail CliError { msg: "option '--delay' requires an argument" }
-                }
-                opts.delay_cs = .Some(parse_u16_strict(args[i + 1], "delay")?)
-                continue(i + 2)
-            } else if arg.starts_with("--delay=") {
-                opts.delay_cs = .Some(parse_u16_strict(arg[8..arg.len()], "delay")?)
-                continue(i + 1)
-            } else if arg == "--disposal" {
-                if i + 1 >= args.len() {
-                    fail CliError { msg: "option '--disposal' requires an argument" }
-                }
-                opts.disposal = .Some(parse_disposal(args[i + 1])?)
-                continue(i + 2)
-            } else if arg.starts_with("--disposal=") {
-                opts.disposal = .Some(parse_disposal(arg[11..arg.len()])?)
-                continue(i + 1)
-            } else if arg == "--position" {
-                if i + 1 >= args.len() {
-                    fail CliError { msg: "option '--position' requires an argument" }
-                }
-                let (px, py) = parse_position(args[i + 1])?
-                opts.position_x = .Some(px)
-                opts.position_y = .Some(py)
-                continue(i + 2)
-            } else if arg.starts_with("--position=") {
-                let (px, py) = parse_position(arg[11..arg.len()])?
-                opts.position_x = .Some(px)
-                opts.position_y = .Some(py)
-                continue(i + 1)
-            } else if arg == "--logical-screen" {
-                if i + 1 >= args.len() {
-                    fail CliError { msg: "option '--logical-screen' requires an argument" }
-                }
-                let (sw, sh) = parse_logical_screen(args[i + 1])?
-                opts.screen_w = .Some(sw)
-                opts.screen_h = .Some(sh)
-                continue(i + 2)
-            } else if arg.starts_with("--logical-screen=") {
-                let (sw, sh) = parse_logical_screen(arg[17..arg.len()])?
-                opts.screen_w = .Some(sw)
-                opts.screen_h = .Some(sh)
-                continue(i + 1)
-            } else if arg == "--background" {
-                if i + 1 >= args.len() {
-                    fail CliError { msg: "option '--background' requires an argument" }
-                }
-                opts.set_background = true
-                opts.background = .Some(parse_color(args[i + 1])?)
-                continue(i + 2)
-            } else if arg.starts_with("--background=") {
-                opts.set_background = true
-                opts.background = .Some(parse_color(arg[13..arg.len()])?)
-                continue(i + 1)
-            } else if arg == "--transparent" {
-                if i + 1 >= args.len() {
-                    fail CliError { msg: "option '--transparent' requires an argument" }
-                }
-                opts.set_transparent = true
-                opts.transparent = .Some(parse_color(args[i + 1])?)
-                continue(i + 2)
-            } else if arg.starts_with("--transparent=") {
-                opts.set_transparent = true
-                opts.transparent = .Some(parse_color(arg[14..arg.len()])?)
-                continue(i + 1)
-            } else if arg == "--loopcount" {
-                opts.set_loop = true
-                opts.loop_count = .Forever
-                continue(i + 1)
-            } else if arg.starts_with("--loopcount=") {
-                opts.set_loop = true
-                opts.loop_count = parse_loopcount_val(arg[12..arg.len()])?
-                continue(i + 1)
-            } else if arg == "--comment" {
-                if i + 1 >= args.len() {
-                    fail CliError { msg: "option '--comment' requires an argument" }
-                }
-                opts.add_comments.push(args[i + 1].clone())
-                continue(i + 2)
-            } else if arg.starts_with("--comment=") {
-                opts.add_comments.push(arg[10..arg.len()].clone())
-                continue(i + 1)
-            } else {
-                fail CliError { msg: "unrecognized option '$arg'" }
-            }
+            let ni = parse_long_flag(arg, args, i, mut opts, mut pending_name, mut active_action, mut action_targets, mut action_inputs)?
+            continue(ni)
         } else if !end_of_opts && arg.starts_with("-") && arg.len() > 1 {
-            // Short option(s), supporting combined flags like `-Ih` or `-Id10`
             let next_i = loop (j: u64 = 1) {
                 if j >= arg.len() {
                     break i + 1
                 }
                 let ch = arg.byte(j)
-                if ch == 0x68u8 { // 'h'
-                    opts.show_help = true
-                    continue(j + 1)
-                } else if ch == 0x49u8 { // 'I'
-                    opts.info_count = opts.info_count + 1
-                    continue(j + 1)
-                } else if ch == 0x6Du8 { // 'm'
-                    set_mode(mut opts, .Merge)?
-                    continue(j + 1)
-                } else if ch == 0x62u8 { // 'b'
-                    set_mode(mut opts, .Batch)?
-                    continue(j + 1)
-                } else if ch == 0x65u8 { // 'e'
-                    set_mode(mut opts, .Explode)?
-                    continue(j + 1)
-                } else if ch == 0x55u8 { // 'U'
-                    set_optimize(mut opts, .Unoptimize)?
-                    continue(j + 1)
-                } else if ch == 0x4Fu8 { // 'O'
+                if ch == 0x68u8 { opts.show_help = true; continue(j + 1) }
+                else if ch == 0x49u8 { opts.info_count = opts.info_count + 1; continue(j + 1) }
+                else if ch == 0x6Du8 { set_mode(mut opts, .Merge)?; continue(j + 1) }
+                else if ch == 0x62u8 { set_mode(mut opts, .Batch)?; continue(j + 1) }
+                else if ch == 0x65u8 { set_mode(mut opts, .Explode)?; continue(j + 1) }
+                else if ch == 0x55u8 { set_optimize(mut opts, .Unoptimize)?; continue(j + 1) }
+                else if ch == 0x4Fu8 { // 'O'
                     if j + 1 < arg.len() {
-                        let rest = arg[(j + 1)..arg.len()]
-                        if rest == "keep-empty" {
-                            opts.keep_empty = true
-                        } else if rest == "no-keep-empty" {
-                            opts.keep_empty = false
-                        } else if rest == "0" {
-                            set_optimize(mut opts, .None)?
-                        } else if rest == "1" {
-                            set_optimize(mut opts, .Level1)?
-                        } else if rest == "2" {
-                            set_optimize(mut opts, .Level2)?
-                        } else if rest == "3" {
-                            set_optimize(mut opts, .Level3)?
-                        } else {
-                            fail CliError { msg: "invalid optimization level '$rest' (expected 0, 1, 2, 3, keep-empty, or no-keep-empty)" }
-                        }
+                        apply_optimize_arg(mut opts, arg[(j + 1)..arg.len()])?
                     } else {
                         set_optimize(mut opts, .Level1)?
                     }
                     break i + 1
-                } else if ch == 0x6Cu8 { // 'l' (optional attached arg)
+                } else if ch == 0x6Cu8 { // 'l'
                     opts.set_loop = true
-                    if j + 1 < arg.len() {
-                        opts.loop_count = parse_loopcount_val(arg[(j + 1)..arg.len()])?
+                    opts.loop_count = if j + 1 < arg.len() {
+                        parse_loopcount_val(arg[(j + 1)..arg.len()])?
                     } else {
-                        opts.loop_count = .Forever
+                        .Forever
                     }
                     break i + 1
-                } else if ch == 0x6Fu8 { // 'o'
-                    let (val, ni) = take_short_arg(args, i, arg, j, "o")?
-                    opts.output_path = .Some(val)
-                    break ni
-                } else if ch == 0x64u8 { // 'd'
-                    let (val, ni) = take_short_arg(args, i, arg, j, "d")?
-                    opts.delay_cs = .Some(parse_u16_strict(val, "delay")?)
-                    break ni
-                } else if ch == 0x44u8 { // 'D'
-                    let (val, ni) = take_short_arg(args, i, arg, j, "D")?
-                    opts.disposal = .Some(parse_disposal(val)?)
-                    break ni
-                } else if ch == 0x70u8 { // 'p'
-                    let (val, ni) = take_short_arg(args, i, arg, j, "p")?
-                    let (px, py) = parse_position(val)?
-                    opts.position_x = .Some(px)
-                    opts.position_y = .Some(py)
-                    break ni
-                } else if ch == 0x53u8 { // 'S'
-                    let (val, ni) = take_short_arg(args, i, arg, j, "S")?
-                    let (sw, sh) = parse_logical_screen(val)?
-                    opts.screen_w = .Some(sw)
-                    opts.screen_h = .Some(sh)
-                    break ni
-                } else if ch == 0x42u8 { // 'B'
-                    let (val, ni) = take_short_arg(args, i, arg, j, "B")?
-                    opts.set_background = true
-                    opts.background = .Some(parse_color(val)?)
-                    break ni
-                } else if ch == 0x74u8 { // 't'
-                    let (val, ni) = take_short_arg(args, i, arg, j, "t")?
-                    opts.set_transparent = true
-                    opts.transparent = .Some(parse_color(val)?)
-                    break ni
-                } else if ch == 0x63u8 { // 'c'
-                    let (val, ni) = take_short_arg(args, i, arg, j, "c")?
-                    opts.add_comments.push(val)
-                    break ni
-                } else if ch == 0x6Eu8 { // 'n'
-                    let (val, ni) = take_short_arg(args, i, arg, j, "n")?
-                    pending_name = .Some(val)
+                } else if ch == 0x6Fu8 || ch == 0x64u8 || ch == 0x44u8 || ch == 0x70u8
+                    || ch == 0x53u8 || ch == 0x42u8 || ch == 0x74u8 || ch == 0x63u8 || ch == 0x6Eu8 {
+                    let (val, ni): (str, u64) = if j + 1 < arg.len() {
+                        (arg[(j + 1)..arg.len()].clone(), i + 1)
+                    } else {
+                        if i + 1 >= args.len() {
+                            fail cli_err("missing arg: ", arg)
+                        }
+                        (args[i + 1].clone(), i + 2)
+                    }
+                    apply_value_opt(ch, move val, mut opts, mut pending_name)?
                     break ni
                 } else {
-                    fail CliError { msg: "unrecognized option '$arg'" }
+                    fail cli_err("unknown option: ", arg)
                 }
             }
             continue(next_i)
         } else if !end_of_opts && arg.starts_with("#") {
             let spec = parse_frame_spec(arg[1..arg.len()].clone())?
-            if active_action == 1 {
+            if active_action == 1 || (active_action == 3 && action_targets.is_empty()) || (active_action == 4 && action_inputs.is_empty()) {
                 action_targets.push(spec)
-            } else if active_action == 3 && action_targets.is_empty() {
-                action_targets.push(spec)
-            } else if active_action == 4 && action_inputs.is_empty() {
-                action_targets.push(spec)
-            } else if active_action == 2 || active_action == 3 || active_action == 4 {
+            } else if active_action >= 2 {
                 add_frame_spec_to(mut action_inputs, spec, mut pending_name)
             } else {
                 add_frame_spec_to(mut opts.inputs, spec, mut pending_name)
             }
             continue(i + 1)
         } else {
-            // File path, possibly with trailing `#spec` (e.g. `file.gif#0-3` or `file.gif#hero`)
-            let hash_opt: Option<u64> = try {
-                .Some(arg.find("#")?)
-            } catch {
-                std.NotFound => .None,
-            }
+            let hash_opt: Option<u64> = if end_of_opts { .None } else { find_byte(arg, 0x23u8, 1u64) }
+            let nm = pending_name
+            pending_name = .None
             let new_spec = match hash_opt {
-                .Some(pos) if pos > 0 && !end_of_opts => {
-                    let path = arg[0..pos].clone()
+                .Some(pos) => {
                     let spec = parse_frame_spec(arg[(pos + 1)..arg.len()].clone())?
-                    let nm = pending_name
-                    pending_name = .None
-                    InputSpec { path, frame_specs: [spec], name: nm }
+                    InputSpec { path: arg[0..pos].clone(), frame_specs: [spec], name: nm }
                 },
-                _ => {
-                    let nm = pending_name
-                    pending_name = .None
-                    InputSpec { path: arg.clone(), frame_specs: [], name: nm }
-                },
+                .None => InputSpec { path: arg.clone(), frame_specs: [], name: nm },
             }
             if active_action == 1 {
                 flush_action(mut opts, mut active_action, mut action_targets, mut action_inputs)?
                 opts.inputs.push(new_spec)
-            } else if active_action == 2 || active_action == 3 || active_action == 4 {
+            } else if active_action >= 2 {
                 action_inputs.push(new_spec)
             } else {
                 opts.inputs.push(new_spec)

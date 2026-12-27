@@ -24,11 +24,17 @@ pub fn select_frame_indices_for_gif(specs: [FrameSpec], frames: [bgifsicle.gif.F
             .Index(raw) => {
                 let r = resolve_index(raw, frame_count)
                 if r < 0 || r >= frame_count.to_i64() {
-                    fail CliError { msg: "frame #$raw out of range (image has $frame_count frames)" }
+                    let msg = "frame #"
+                    std.text.push_i64(mut msg, raw)
+                    msg.push(" out of range")
+                    fail CliError { msg }
                 }
                 out.push(r.to_u64())
             },
             .Range { start, end } => {
+                if frame_count == 0 {
+                    continue
+                }
                 let lo: i64 = match start {
                     .Some(s) => resolve_index(s, frame_count),
                     .None => 0i64,
@@ -37,17 +43,13 @@ pub fn select_frame_indices_for_gif(specs: [FrameSpec], frames: [bgifsicle.gif.F
                     .Some(e) => resolve_index(e, frame_count),
                     .None => frame_count.to_i64() - 1,
                 }
-                if frame_count == 0 {
-                    continue
-                }
-                let clo = std.num.max(lo, 0i64)
-                let chi = std.num.min(hi, frame_count.to_i64() - 1)
-                if clo <= chi {
-                    let cur = clo
-                    while cur <= chi {
-                        out.push(cur.to_u64())
-                        cur = cur + 1
-                    }
+                let clo = if lo > 0i64 { lo } else { 0i64 }
+                let max_hi = frame_count.to_i64() - 1
+                let chi = if hi < max_hi { hi } else { max_hi }
+                let cur = clo
+                while cur <= chi {
+                    out.push(cur.to_u64())
+                    cur = cur + 1
                 }
             },
             .Name(name) => {
@@ -64,7 +66,7 @@ pub fn select_frame_indices_for_gif(specs: [FrameSpec], frames: [bgifsicle.gif.F
                 }
                 match found {
                     .Some(idx) => out.push(idx),
-                    .None => fail CliError { msg: "no frame named '#$name'" },
+                    .None => fail cli_err("no frame named #", name),
                 }
             },
         }
@@ -72,64 +74,14 @@ pub fn select_frame_indices_for_gif(specs: [FrameSpec], frames: [bgifsicle.gif.F
     out
 }
 
-priv fn clone_color_table(ct: bgifsicle.gif.ColorTable) -> bgifsicle.gif.ColorTable {
-    let colors: Vec<bgifsicle.gif.Rgb> = Vec.with_capacity<bgifsicle.gif.Rgb>(ct.colors.len())
-    for c in ct.colors {
-        colors.push(c)
-    }
-    bgifsicle.gif.ColorTable { colors }
-}
-
-priv fn clone_extension(ext: bgifsicle.gif.ExtensionBlock) -> bgifsicle.gif.ExtensionBlock {
-    let sub_blocks: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(ext.sub_blocks.len())
-    for blk in ext.sub_blocks {
-        let b = std.bytes.Bytes.with_capacity(blk.len())
-        b.push_bytes(blk)
-        sub_blocks.push(b.into_vec())
-    }
-    bgifsicle.gif.ExtensionBlock { label: ext.label, sub_blocks }
-}
-
-priv fn clone_frame(f: bgifsicle.gif.Frame) -> bgifsicle.gif.Frame {
-    let lct: Option<bgifsicle.gif.ColorTable> = match f.local_color_table {
-        .Some(ct) => .Some(clone_color_table(ct)),
-        .None => .None,
-    }
-    let exts: Vec<bgifsicle.gif.ExtensionBlock> = Vec.with_capacity<bgifsicle.gif.ExtensionBlock>(f.leading_extensions.len())
-    for e in f.leading_extensions {
-        exts.push(clone_extension(e))
-    }
-    let raw_b = std.bytes.Bytes.with_capacity(f.image_data.raw_sub_blocks.len())
-    raw_b.push_bytes(f.image_data.raw_sub_blocks)
-    bgifsicle.gif.Frame {
-        left: f.left,
-        top: f.top,
-        width: f.width,
-        height: f.height,
-        interlaced: f.interlaced,
-        sorted: f.sorted,
-        local_color_table: lct,
-        gce: f.gce,
-        leading_extensions: exts,
-        image_data: bgifsicle.gif.ImageData {
-            lzw_min_code_size: f.image_data.lzw_min_code_size,
-            raw_sub_blocks: raw_b.into_vec(),
-        },
-    }
-}
-
-priv fn is_name_extension(ext: bgifsicle.gif.ExtensionBlock) -> bool {
-    ext.is_name()
-}
-
 priv fn set_frame_name(mut frame: bgifsicle.gif.Frame, name: str) {
     let kept: Vec<bgifsicle.gif.ExtensionBlock> = []
     for ext in frame.leading_extensions {
         if !ext.is_name() {
-            kept.push(clone_extension(ext))
+            kept.push(bgifsicle.gif.clone_extension(ext))
         }
     }
-    kept.push(bgifsicle.gif.make_name_extension(name))
+    kept.push(bgifsicle.gif.make_text_extension(0xCEu8, name))
     frame.leading_extensions = kept
 }
 
@@ -137,10 +89,10 @@ priv fn should_keep_extension(ext: bgifsicle.gif.ExtensionBlock, opts: Options) 
     if opts.clear_comments && ext.is_comment() {
         return false
     }
-    if opts.clear_names && is_name_extension(ext) {
+    if opts.clear_names && ext.is_name() {
         return false
     }
-    if opts.clear_extensions && !ext.is_comment() && !is_name_extension(ext) {
+    if opts.clear_extensions && !ext.is_comment() && !ext.is_name() {
         return false
     }
     true
@@ -150,7 +102,7 @@ priv fn filter_extensions(exts: [bgifsicle.gif.ExtensionBlock], opts: Options) -
     let out: Vec<bgifsicle.gif.ExtensionBlock> = []
     for e in exts {
         if should_keep_extension(e, opts) {
-            out.push(clone_extension(e))
+            out.push(bgifsicle.gif.clone_extension(e))
         }
     }
     out
@@ -159,34 +111,16 @@ priv fn filter_extensions(exts: [bgifsicle.gif.ExtensionBlock], opts: Options) -
 priv fn resolve_color_in_table(ct: bgifsicle.gif.ColorTable, spec: ColorSpec, label: str) -> u8 fails { CliError } {
     let n = ct.len()
     if n == 0 {
-        fail CliError { msg: "$label: color table is empty" }
+        fail cli_err(label, ": empty color table")
     }
     match spec {
         .Index(idx) => {
             if idx.to_u64() >= n {
-                fail CliError { msg: "$label: color index $idx out of range (0..${n - 1})" }
+                fail cli_err(label, ": color index out of range")
             }
             idx
         },
-        .Rgb { r, g, b } => {
-            let best_idx: u64 = 0
-            let best_dist: i64 = 1_000_000_000i64
-            for i in 0..n {
-                let c = ct.colors[i]
-                if c.r == r && c.g == g && c.b == b {
-                    return i.to_u8()
-                }
-                let dr = c.r.to_i64() - r.to_i64()
-                let dg = c.g.to_i64() - g.to_i64()
-                let db = c.b.to_i64() - b.to_i64()
-                let dist = dr * dr + dg * dg + db * db
-                if dist < best_dist {
-                    best_dist = dist
-                    best_idx = i
-                }
-            }
-            best_idx.to_u8()
-        },
+        .Rgb { r, g, b } => bgifsicle.gif.nearest_rgb(ct.colors.view_of(), r, g, b, .None).to_u8(),
     }
 }
 
@@ -226,14 +160,12 @@ priv fn apply_frame_edits(mut frame: bgifsicle.gif.Frame, gct: Option<bgifsicle.
             let new_trans: Option<u8> = if opts.set_transparent {
                 match opts.transparent {
                     .None => .None,
-                    .Some(cspec) => {
-                        match frame.local_color_table {
-                            .Some(lct) => .Some(resolve_color_in_table(lct, cspec, "transparent")?),
-                            .None => match gct {
-                                .Some(gc) => .Some(resolve_color_in_table(gc, cspec, "transparent")?),
-                                .None => fail CliError { msg: "transparent: frame has no active color table" },
-                            },
-                        }
+                    .Some(cspec) => match frame.local_color_table {
+                        .Some(lct) => .Some(resolve_color_in_table(lct, cspec, "transparent")?),
+                        .None => match gct {
+                            .Some(gc) => .Some(resolve_color_in_table(gc, cspec, "transparent")?),
+                            .None => fail CliError { msg: "transparent: no table" },
+                        },
                     },
                 }
             } else {
@@ -263,7 +195,7 @@ priv fn resolve_screen_and_bg(max_w: u16, max_h: u16, base_bg: u8, out_gct: Opti
             .None => 0u8,
             .Some(cspec) => match out_gct {
                 .Some(ct) => resolve_color_in_table(ct, cspec, "background")?,
-                .None => fail CliError { msg: "background: image has no global color table" },
+                .None => fail CliError { msg: "background: no GCT" },
             },
         }
     } else {
@@ -278,26 +210,18 @@ priv fn prepend_comments(mut out_frames: Vec<bgifsicle.gif.Frame>, mut out_trail
     }
     let new_comments: Vec<bgifsicle.gif.ExtensionBlock> = []
     for c in opts.add_comments {
-        new_comments.push(bgifsicle.gif.make_comment_extension(c))
+        new_comments.push(bgifsicle.gif.make_text_extension(0xFEu8, c))
     }
     if !out_frames.is_empty() {
         let combined: Vec<bgifsicle.gif.ExtensionBlock> = new_comments
         for existing in out_frames[0].leading_extensions {
-            combined.push(clone_extension(existing))
+            combined.push(bgifsicle.gif.clone_extension(existing))
         }
         out_frames[0].leading_extensions = combined
     } else {
         for nc in move new_comments {
             out_trailing.push(move nc)
         }
-    }
-}
-
-priv fn color_tables_equal(a: Option<bgifsicle.gif.ColorTable>, b: Option<bgifsicle.gif.ColorTable>) -> bool {
-    match (a, b) {
-        (.Some(ca), .Some(cb)) => ca.equals(cb),
-        (.None, .None) => true,
-        _ => false,
     }
 }
 
@@ -327,31 +251,20 @@ priv fn collect_frames_from_inputs(
         if g.version == .V89a {
             out_version = .V89a
         }
-        let fspecs: [FrameSpec] = if idx < specs.len() {
-            specs[idx].frame_specs.view_of()
-        } else {
-            []
-        }
-        let pending_name: Option<str> = if idx < specs.len() {
-            specs[idx].name
-        } else {
-            .None
-        }
+        let fspecs: [FrameSpec] = if idx < specs.len() { specs[idx].frame_specs.view_of() } else { [] }
+        let pending_name: Option<str> = if idx < specs.len() { specs[idx].name } else { .None }
         let selected = select_frame_indices_for_gif(fspecs, g.frames.view_of())?
-        let same_gct = (is_base && idx == 0) || color_tables_equal(g.screen.global_color_table, out_gct)
+        let same_gct = (is_base && idx == 0) || bgifsicle.gif.color_tables_equal_opt(g.screen.global_color_table, out_gct)
 
         let first_frame = true
         for fi in selected {
-            let frame = clone_frame(g.frames[fi])
-
-            // Promote differing input GCT to frame-level LCT for lossless merge
+            let frame = bgifsicle.gif.clone_frame(g.frames[fi])
             if frame.local_color_table.is_none() && !same_gct {
                 if g.screen.global_color_table is .Some(gct) {
-                    frame.local_color_table = .Some(clone_color_table(gct))
+                    frame.local_color_table = .Some(bgifsicle.gif.clone_color_table(gct))
                     frame.sorted = g.screen.sorted
                 }
             }
-
             apply_frame_edits(mut frame, out_gct, opts)?
             if first_frame {
                 if pending_name is .Some(nm) {
@@ -359,19 +272,16 @@ priv fn collect_frames_from_inputs(
                 }
                 first_frame = false
             }
-
             expand_bounds(frame.width, frame.height, frame.left, frame.top, mut max_w, mut max_h)
             result.push(frame)
         }
 
-        // Preserve logical screen dimensions from inputs too
         if g.screen.width > max_w { max_w = g.screen.width }
         if g.screen.height > max_h { max_h = g.screen.height }
 
-        // Keep trailing extensions from inputs
         for ext in g.trailing_extensions {
             if should_keep_extension(ext, opts) {
-                out_trailing.push(clone_extension(ext))
+                out_trailing.push(bgifsicle.gif.clone_extension(ext))
             }
         }
     }
@@ -387,6 +297,28 @@ priv fn index_in_list(list: [u64], target: u64) -> bool {
     false
 }
 
+priv fn splice_frames(
+    mut out_frames: Vec<bgifsicle.gif.Frame>,
+    skip: [u64],
+    insert_at: Option<u64>,
+    move added: Vec<bgifsicle.gif.Frame>,
+) {
+    let rebuilt: Vec<bgifsicle.gif.Frame> = []
+    let fi: u64 = 0
+    for f in move std.mem.take(mut out_frames) {
+        if insert_at == .Some(fi) {
+            for af in move std.mem.take(mut added) {
+                rebuilt.push(move af)
+            }
+        }
+        if !index_in_list(skip, fi) {
+            rebuilt.push(move f)
+        }
+        fi = fi + 1
+    }
+    out_frames = rebuilt
+}
+
 priv fn apply_frame_actions(
     mut out_frames: Vec<bgifsicle.gif.Frame>,
     mut out_trailing: Vec<bgifsicle.gif.ExtensionBlock>,
@@ -400,21 +332,11 @@ priv fn apply_frame_actions(
 ) fails { CliError } {
     for ai in 0..actions.len() {
         let act = actions[ai]
-        let agifs: [bgifsicle.gif.GifFile] = if ai < action_gifs.len() {
-            action_gifs[ai].view_of()
-        } else {
-            []
-        }
+        let agifs: [bgifsicle.gif.GifFile] = if ai < action_gifs.len() { action_gifs[ai].view_of() } else { [] }
         match act {
             .Delete(targets) => {
                 let matched = select_frame_indices_for_gif(targets.view_of(), out_frames.view_of())?
-                let kept: Vec<bgifsicle.gif.Frame> = []
-                for fi in 0..out_frames.len() {
-                    if !index_in_list(matched.view_of(), fi) {
-                        kept.push(clone_frame(out_frames[fi]))
-                    }
-                }
-                out_frames = kept
+                splice_frames(mut out_frames, matched.view_of(), .None, move [])
             },
             .Append(inputs) => {
                 let added = collect_frames_from_inputs(
@@ -428,31 +350,20 @@ priv fn apply_frame_actions(
             .InsertBefore { target, inputs } => {
                 let matched = select_frame_indices_for_gif([target.clone()], out_frames.view_of())?
                 if matched.is_empty() {
-                    fail CliError { msg: "option '--insert-before' target matched no frames" }
+                    fail CliError { msg: "--insert-before: no match" }
                 }
-                let insert_at = matched[0]
                 let added = collect_frames_from_inputs(
                     agifs, inputs.view_of(), out_gct, false,
                     mut out_version, mut max_w, mut max_h, mut out_trailing, opts,
                 )?
-                let rebuilt: Vec<bgifsicle.gif.Frame> = Vec.with_capacity<bgifsicle.gif.Frame>(out_frames.len() + added.len())
-                for fi in 0..out_frames.len() {
-                    if fi == insert_at {
-                        for af in added {
-                            rebuilt.push(clone_frame(af))
-                        }
-                    }
-                    rebuilt.push(clone_frame(out_frames[fi]))
-                }
-                out_frames = rebuilt
+                splice_frames(mut out_frames, [], .Some(matched[0]), move added)
             },
             .Replace { targets, inputs } => {
                 let matched = select_frame_indices_for_gif(targets.view_of(), out_frames.view_of())?
                 if matched.is_empty() {
-                    fail CliError { msg: "option '--replace' target matched no frames" }
+                    fail CliError { msg: "--replace: no match" }
                 }
-                let first_idx = matched[0]
-                let inherited_name = out_frames[first_idx].name()
+                let inherited_name = out_frames[matched[0]].name()
                 let added = collect_frames_from_inputs(
                     agifs, inputs.view_of(), out_gct, false,
                     mut out_version, mut max_w, mut max_h, mut out_trailing, opts,
@@ -462,22 +373,39 @@ priv fn apply_frame_actions(
                         set_frame_name(mut added[0], nm)
                     }
                 }
-                let rebuilt: Vec<bgifsicle.gif.Frame> = []
-                let inserted = false
-                for fi in 0..out_frames.len() {
-                    if fi == first_idx && !inserted {
-                        for af in added {
-                            rebuilt.push(clone_frame(af))
-                        }
-                        inserted = true
-                    }
-                    if !index_in_list(matched.view_of(), fi) {
-                        rebuilt.push(clone_frame(out_frames[fi]))
-                    }
-                }
-                out_frames = rebuilt
+                splice_frames(mut out_frames, matched.view_of(), .Some(matched[0]), move added)
             },
         }
+    }
+}
+
+priv fn finalize_gif(
+    version: bgifsicle.gif.GifVersion,
+    base_screen: bgifsicle.gif.ScreenDescriptor,
+    move out_gct: Option<bgifsicle.gif.ColorTable>,
+    out_loop: bgifsicle.gif.LoopCount,
+    move out_frames: Vec<bgifsicle.gif.Frame>,
+    move out_trailing: Vec<bgifsicle.gif.ExtensionBlock>,
+    max_w: u16,
+    max_h: u16,
+    opts: Options,
+) -> bgifsicle.gif.GifFile fails { CliError } {
+    prepend_comments(mut out_frames, mut out_trailing, opts)
+    let (final_w, final_h, final_bg) = resolve_screen_and_bg(max_w, max_h, base_screen.bg_color_index, out_gct, opts)?
+    bgifsicle.gif.GifFile {
+        version,
+        screen: bgifsicle.gif.ScreenDescriptor {
+            width: final_w,
+            height: final_h,
+            color_resolution: base_screen.color_resolution,
+            sorted: base_screen.sorted,
+            bg_color_index: final_bg,
+            pixel_aspect_ratio: base_screen.pixel_aspect_ratio,
+            global_color_table: out_gct,
+        },
+        loop_count: out_loop,
+        frames: out_frames,
+        trailing_extensions: out_trailing,
     }
 }
 
@@ -492,24 +420,12 @@ pub fn apply_ops_with_actions(
     if inputs.is_empty() {
         fail CliError { msg: "no input GIF files" }
     }
-
     let first = inputs[0]
     let out_version = first.version
-    let out_gct: Option<bgifsicle.gif.ColorTable> = match first.screen.global_color_table {
-        .Some(ct) => .Some(clone_color_table(ct)),
-        .None => .None,
-    }
-    let out_color_res = first.screen.color_resolution
-    let out_sorted = first.screen.sorted
-    let base_bg = first.screen.bg_color_index
-    let out_aspect = first.screen.pixel_aspect_ratio
+    let out_gct = bgifsicle.gif.clone_color_table_opt(first.screen.global_color_table)
     let max_w: u16 = 0u16
     let max_h: u16 = 0u16
-    let out_loop: bgifsicle.gif.LoopCount = if opts.set_loop {
-        opts.loop_count
-    } else {
-        first.loop_count
-    }
+    let out_loop: bgifsicle.gif.LoopCount = if opts.set_loop { opts.loop_count } else { first.loop_count }
 
     let out_trailing: Vec<bgifsicle.gif.ExtensionBlock> = []
     let out_frames = collect_frames_from_inputs(
@@ -525,78 +441,27 @@ pub fn apply_ops_with_actions(
         )?
     }
 
-    prepend_comments(mut out_frames, mut out_trailing, opts)
-    let (final_w, final_h, final_bg) = resolve_screen_and_bg(max_w, max_h, base_bg, out_gct, opts)?
-
-    bgifsicle.gif.GifFile {
-        version: out_version,
-        screen: bgifsicle.gif.ScreenDescriptor {
-            width: final_w,
-            height: final_h,
-            color_resolution: out_color_res,
-            sorted: out_sorted,
-            bg_color_index: final_bg,
-            pixel_aspect_ratio: out_aspect,
-            global_color_table: out_gct,
-        },
-        loop_count: out_loop,
-        frames: out_frames,
-        trailing_extensions: out_trailing,
-    }
+    finalize_gif(out_version, first.screen, move out_gct, out_loop, move out_frames, move out_trailing, max_w, max_h, opts)?
 }
 
 /// Extracts a single frame into a standalone GifFile for `--explode`, preserving
 /// logical screen dimensions and loop count while applying metadata edits.
 pub fn apply_single_frame(g: bgifsicle.gif.GifFile, frame_index: u64, opts: Options) -> bgifsicle.gif.GifFile fails { CliError } {
-    let out_gct: Option<bgifsicle.gif.ColorTable> = match g.screen.global_color_table {
-        .Some(ct) => .Some(clone_color_table(ct)),
-        .None => .None,
-    }
-    let out_loop: bgifsicle.gif.LoopCount = if opts.set_loop {
-        opts.loop_count
-    } else {
-        g.loop_count
-    }
-    let frame = clone_frame(g.frames[frame_index])
+    let out_gct = bgifsicle.gif.clone_color_table_opt(g.screen.global_color_table)
+    let out_loop: bgifsicle.gif.LoopCount = if opts.set_loop { opts.loop_count } else { g.loop_count }
+    let frame = bgifsicle.gif.clone_frame(g.frames[frame_index])
     apply_frame_edits(mut frame, out_gct, opts)?
-
-    let fw_u64 = frame.left.to_u64() + frame.width.to_u64()
-    let fh_u64 = frame.top.to_u64() + frame.height.to_u64()
-    let fw: u16 = if fw_u64 > 65535u64 { 65535u16 } else { fw_u64.to_u16() }
-    let fh: u16 = if fh_u64 > 65535u64 { 65535u16 } else { fh_u64.to_u16() }
-    let max_w = if fw > g.screen.width { fw } else { g.screen.width }
-    let max_h = if fh > g.screen.height { fh } else { g.screen.height }
-
+    let max_w = g.screen.width
+    let max_h = g.screen.height
+    expand_bounds(frame.width, frame.height, frame.left, frame.top, mut max_w, mut max_h)
     let out_frames: Vec<bgifsicle.gif.Frame> = [frame]
-    let out_trailing: Vec<bgifsicle.gif.ExtensionBlock> = []
-    for ext in g.trailing_extensions {
-        if should_keep_extension(ext, opts) {
-            out_trailing.push(clone_extension(ext))
-        }
-    }
-    prepend_comments(mut out_frames, mut out_trailing, opts)
-    let (final_w, final_h, final_bg) = resolve_screen_and_bg(max_w, max_h, g.screen.bg_color_index, out_gct, opts)?
-
-    bgifsicle.gif.GifFile {
-        version: g.version,
-        screen: bgifsicle.gif.ScreenDescriptor {
-            width: final_w,
-            height: final_h,
-            color_resolution: g.screen.color_resolution,
-            sorted: g.screen.sorted,
-            bg_color_index: final_bg,
-            pixel_aspect_ratio: g.screen.pixel_aspect_ratio,
-            global_color_table: out_gct,
-        },
-        loop_count: out_loop,
-        frames: out_frames,
-        trailing_extensions: out_trailing,
-    }
+    let out_trailing = filter_extensions(g.trailing_extensions, opts)
+    finalize_gif(g.version, g.screen, move out_gct, out_loop, move out_frames, move out_trailing, max_w, max_h, opts)?
 }
 
 priv fn dummy_frame(name: Option<str>) -> bgifsicle.gif.Frame {
     let exts: Vec<bgifsicle.gif.ExtensionBlock> = match name {
-        .Some(nm) => [bgifsicle.gif.make_name_extension(nm)],
+        .Some(nm) => [bgifsicle.gif.make_text_extension(0xCEu8, nm)],
         .None => [],
     }
     bgifsicle.gif.Frame {

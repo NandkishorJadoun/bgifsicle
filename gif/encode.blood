@@ -1,8 +1,7 @@
 namespace bgifsicle.gif
 
 priv fn write_color_table(mut w: std.bytes.Writer, ct: ColorTable) {
-    let bits = ct.size_bits()
-    let target_len: u64 = 1u64 << (bits.to_u64() + 1)
+    let target_len: u64 = 1u64 << (ct.size_bits().to_u64() + 1)
     for i in 0..target_len {
         if i < ct.colors.len() {
             let c = ct.colors[i]
@@ -19,19 +18,16 @@ priv fn write_color_table(mut w: std.bytes.Writer, ct: ColorTable) {
 
 priv fn write_sub_blocks(mut w: std.bytes.Writer, blocks: [Vec<u8>]) {
     for blk in blocks {
-        if !blk.is_empty() {
-            let len = blk.len()
-            // Guard against sub-blocks larger than 255 bytes
-            if len <= 255 {
-                w.push_u8(len.to_u8())
-                w.push_bytes(blk)
-            } else {
-                let rechunked = pack_sub_blocks(blk)
-                for chunk in rechunked {
-                    w.push_u8(chunk.len().to_u8())
-                    w.push_bytes(chunk)
-                }
+        let len = blk.len()
+        loop (pos: u64 = 0) {
+            if pos >= len {
+                break
             }
+            let remain = len - pos
+            let chunk = if remain > 255 { 255 } else { remain }
+            w.push_u8(chunk.to_u8())
+            w.push_bytes(blk[pos..(pos + chunk)])
+            continue(pos + chunk)
         }
     }
     w.push_u8(0u8)
@@ -49,11 +45,9 @@ priv fn write_gce(mut w: std.bytes.Writer, gce: GraphicControlExt) {
     w.push_u8(4u8)
     let trans_bit: u8 = if gce.transparent_index.is_some() { 1u8 } else { 0u8 }
     let user_bit: u8 = if gce.user_input { 2u8 } else { 0u8 }
-    let packed: u8 = ((gce.disposal & 0x07u8) << 2) | user_bit | trans_bit
-    w.push_u8(packed)
+    w.push_u8(((gce.disposal & 0x07u8) << 2) | user_bit | trans_bit)
     w.push_u16_le(gce.delay_cs)
-    let trans_idx: u8 = gce.transparent_index ?? 0u8
-    w.push_u8(trans_idx)
+    w.push_u8(gce.transparent_index ?? 0u8)
     w.push_u8(0u8)
 }
 
@@ -74,13 +68,7 @@ priv fn write_netscape_loop(mut w: std.bytes.Writer, loop_count: LoopCount) {
 }
 
 priv fn needs_gif89a(gif: GifFile) -> bool {
-    if gif.version == .V89a {
-        return true
-    }
-    if gif.loop_count != .None {
-        return true
-    }
-    if !gif.trailing_extensions.is_empty() {
+    if gif.version == .V89a || gif.loop_count != .None || !gif.trailing_extensions.is_empty() {
         return true
     }
     for f in gif.frames {
@@ -91,55 +79,10 @@ priv fn needs_gif89a(gif: GifFile) -> bool {
     false
 }
 
-priv fn estimate_sub_blocks_len(blocks: [Vec<u8>]) -> u64 {
-    let total: u64 = 1 // trailing 0x00
-    for blk in blocks {
-        let len = blk.len()
-        if len > 0 {
-            let overhead = (len + 254) / 255
-            total = total + len + overhead
-        }
-    }
-    total
-}
-
-priv fn estimate_encoded_size(gif: GifFile) -> u64 {
-    let total: u64 = 14 // header + screen descriptor + trailer
-    if gif.screen.global_color_table is .Some(ct) {
-        let bits = ct.size_bits()
-        total = total + (1u64 << (bits.to_u64() + 1)) * 3
-    }
-    if gif.loop_count != .None {
-        total = total + 19
-    }
-    for frame in gif.frames {
-        for ext in frame.leading_extensions {
-            total = total + 2 + estimate_sub_blocks_len(ext.sub_blocks)
-        }
-        if frame.gce.is_some() {
-            total = total + 8
-        }
-        total = total + 11 // image descriptor + min code size
-        if frame.local_color_table is .Some(ct) {
-            let bits = ct.size_bits()
-            total = total + (1u64 << (bits.to_u64() + 1)) * 3
-        }
-        total = total + (if frame.image_data.raw_sub_blocks.is_empty() { 1 } else { frame.image_data.raw_sub_blocks.len() })
-    }
-    for ext in gif.trailing_extensions {
-        total = total + 2 + estimate_sub_blocks_len(ext.sub_blocks)
-    }
-    total
-}
-
 /// Serializes a GifFile back to GIF87a/GIF89a bytes using raw LZW passthrough.
 pub fn encode_gif(gif: GifFile) -> Vec<u8> {
-    let w = std.bytes.Writer.with_capacity(estimate_encoded_size(gif))
-    if needs_gif89a(gif) {
-        w.push_bytes(b"GIF89a")
-    } else {
-        w.push_bytes(b"GIF87a")
-    }
+    let w = std.bytes.Writer.new()
+    w.push_bytes(if needs_gif89a(gif) { b"GIF89a" } else { b"GIF87a" })
 
     w.push_u16_le(gif.screen.width)
     w.push_u16_le(gif.screen.height)
