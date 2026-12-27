@@ -330,7 +330,7 @@ pub fn quantize_colors(pixels: [u32], max_colors: u64, method: ColorMethod) -> C
 /// Maps RGBA pixels to palette indices using a prebuilt `PaletteLut` and `RgbCache`,
 /// optionally applying Floyd-Steinberg error diffusion with row-buffer reuse.
 @overflow(wrap)
-priv fn map_and_dither_reuse(
+pub fn map_and_dither_reuse(
     pixels: [u32],
     width: u64,
     height: u64,
@@ -444,6 +444,131 @@ pub fn map_and_dither(
     map_and_dither_reuse(pixels, width, height, cols, dither, trans_idx, lut, mut cache)
 }
 
+@overflow(wrap)
+priv fn reduce_gif_colors_indexed(gif: GifFile, target_colors: u64, method: ColorMethod) -> GifFile fails { GifError } {
+    let gct = match gif.screen.global_color_table {
+        .Some(c) => c,
+        .None => fail .NoColorTable,
+    }
+    let gcols = gct.colors.view_of()
+    let gct_len = gcols.len()
+    let dec_scratch = LzwDecodeScratch.new()
+    let enc_scratch = LzwEncodeScratch.new()
+    let dec_out: Vec<u8> = []
+    let counts_by_idx: Vec<u64> = Vec.filled<u64>(gct_len, 0u64)
+    let any_trans = false
+
+    // Pass 1: count color frequencies directly from decoded frame indices (L1 cache, no RGBA)
+    for frame in gif.frames {
+        let gce = gce_or_default(frame.gce, 0u8)
+        let fw = frame.width.to_u64()
+        let fh = frame.height.to_u64()
+        let total = fw * fh
+        let inter = decode_frame_into(frame, mut dec_scratch, mut dec_out)?
+        let idx: [u8] = if frame.interlaced { inter.view_of() } else { dec_out.view_of()[0..total] }
+        let ti_u16: u16 = match gce.transparent_index { .Some(t) => t.to_u16(), .None => 0xFFFFu16 }
+        for p in 0..total {
+            let b = idx[p]
+            if b.to_u16() == ti_u16 {
+                any_trans = true
+            } else {
+                let bu = b.to_u64()
+                if bu < gct_len {
+                    counts_by_idx[bu] = counts_by_idx[bu] + 1u64
+                }
+            }
+        }
+    }
+
+    // Build deduplicated opaque histogram over at most 256 GCT entries
+    let uniq: Vec<u32> = Vec.with_capacity<u32>(gct_len)
+    let counts: Vec<u64> = Vec.with_capacity<u64>(gct_len)
+    for i in 0..gct_len {
+        let c = counts_by_idx[i]
+        if c == 0u64 { continue }
+        let px = pack_rgb(gcols[i])
+        let found = false
+        for j in 0..uniq.len() {
+            if uniq[j] == px {
+                counts[j] = counts[j] + c
+                found = true
+                break
+            }
+        }
+        if !found {
+            uniq.push(px)
+            counts.push(c)
+        }
+    }
+
+    let max_opaque = if any_trans { target_colors - 1u64 } else { target_colors }
+    let base_ct = quantize_histogram(uniq.view_of(), counts.view_of(), max_opaque, method)
+    let pal = base_ct.colors
+    let trans_idx: Option<u8> = if any_trans {
+        let ti = pal.len().to_u8()
+        pal.push(Rgb { r: 0u8, g: 0u8, b: 0u8 })
+        .Some(ti)
+    } else {
+        .None
+    }
+    if pal.len() < 2u64 {
+        pal.push(Rgb { r: 0u8, g: 0u8, b: 0u8 })
+    }
+    let out_gct = ColorTable { colors: pal }
+    let out_cols = out_gct.colors.view_of()
+    let min_cs = min_code_size_for_colors(out_gct.len())
+
+    // Build 256-entry index remap table once (at most 256 nearest_rgb calls total!)
+    let remap: Vec<u8> = Vec.with_capacity<u8>(gct_len)
+    for i in 0..gct_len {
+        let c = gcols[i]
+        remap.push(nearest_rgb(out_cols, c.r, c.g, c.b, trans_idx).to_u8())
+    }
+    let ti_out_u8 = trans_idx ?? 0u8
+
+    // Pass 2: remap each frame's sub-rectangle directly through the 256-byte LUT and LZW-encode
+    let out_frames: Vec<Frame> = Vec.with_capacity<Frame>(gif.frames.len())
+    let mapped: Vec<u8> = []
+    for frame in gif.frames {
+        let gce = gce_or_default(frame.gce, 0u8)
+        let fw = frame.width.to_u64()
+        let fh = frame.height.to_u64()
+        let total = fw * fh
+        let inter = decode_frame_into(frame, mut dec_scratch, mut dec_out)?
+        let idx: [u8] = if frame.interlaced { inter.view_of() } else { dec_out.view_of()[0..total] }
+        let ti_u16: u16 = match gce.transparent_index { .Some(t) => t.to_u16(), .None => 0xFFFFu16 }
+        let f_has_trans = false
+        mapped.clear()
+        mapped.reserve(total)
+        for p in 0..total {
+            let b = idx[p]
+            if b.to_u16() == ti_u16 {
+                f_has_trans = true
+                mapped.push(ti_out_u8)
+            } else {
+                let bu = b.to_u64()
+                mapped.push(if bu < gct_len { remap[bu] } else { 0u8 })
+            }
+        }
+        let ti_opt: Option<u8> = if f_has_trans { trans_idx } else { .None }
+        let raw_sub = lzw_encode_sub_blocks_reuse(min_cs, mapped.view_of(), mut enc_scratch)?
+        out_frames.push(make_frame(
+            frame.left, frame.top, frame.width, frame.height, false, false,
+            .None,
+            make_gce_opt(gce.delay_cs, gce.disposal, gce.user_input, ti_opt),
+            frame.leading_extensions.view_of(),
+            min_cs, move raw_sub,
+        ))
+    }
+
+    let out_gct_len = out_gct.len()
+    let res = build_result_gif(gif, move .Some(out_gct), move out_frames)
+    if res.screen.bg_color_index.to_u64() >= out_gct_len {
+        res.screen.bg_color_index = 0u8
+    }
+    res
+}
+
 /// Reduces an entire GIF to a shared global color table of at most `target_colors` entries.
 pub fn reduce_gif_colors(gif: GifFile, target_colors: u64, dither: bool, method: ColorMethod) -> GifFile fails { GifError } {
     if target_colors < 2u64 || target_colors > 256u64 {
@@ -451,6 +576,9 @@ pub fn reduce_gif_colors(gif: GifFile, target_colors: u64, dither: bool, method:
     }
     if gif.frames.is_empty() {
         return build_result_gif(gif, move clone_color_table_opt(gif.screen.global_color_table), move [])
+    }
+    if !dither && can_use_indexed(gif) {
+        return reduce_gif_colors_indexed(gif, target_colors, method)?
     }
 
     let sw = gif.screen.width.to_u64()
@@ -518,19 +646,19 @@ pub fn reduce_gif_colors(gif: GifFile, target_colors: u64, dither: bool, method:
     res
 }
 
-priv struct RgbCache {
+pub struct RgbCache {
     keys: Vec<u32>
     vals: Vec<u8>
 }
 
-priv fn RgbCache.new() -> RgbCache {
+pub fn RgbCache.new() -> RgbCache {
     RgbCache {
         keys: Vec.filled<u32>(4096u64, 0u32),
         vals: Vec.filled<u8>(4096u64, 0u8),
     }
 }
 
-priv fn RgbCache.clear(mut c: RgbCache) {
+pub fn RgbCache.clear(mut c: RgbCache) {
     for i in 0..4096u64 {
         c.keys[i] = 0u32
     }

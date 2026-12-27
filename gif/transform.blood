@@ -736,6 +736,224 @@ priv fn resample_rgba(src: [u32], sw: u64, sh: u64, dw: u64, dh: u64, force_box:
     out
 }
 
+@overflow(wrap)
+priv fn crop_u8(src: [u8], sw: u64, x0: u64, y0: u64, w: u64, h: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(w * h)
+    for dy in 0..h {
+        let row = (y0 + dy) * sw + x0
+        for dx in 0..w {
+            out.push(src[row + dx])
+        }
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn flip_h_u8(src: [u8], w: u64, h: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(w * h)
+    for y in 0..h {
+        let row = y * w
+        for x in 0..w {
+            out.push(src[row + (w - 1u64 - x)])
+        }
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn flip_v_u8(src: [u8], w: u64, h: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(w * h)
+    for y in 0..h {
+        let row = (h - 1u64 - y) * w
+        for x in 0..w {
+            out.push(src[row + x])
+        }
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn rotate_u8(src: [u8], w: u64, h: u64, deg: u16) -> (Vec<u8>, u64, u64) {
+    if deg == 90u16 {
+        let nw = h
+        let nh = w
+        let out: Vec<u8> = Vec.filled<u8>(nw * nh, 0u8)
+        for y in 0..h {
+            let srow = y * w
+            for x in 0..w {
+                out[x * nw + (h - 1u64 - y)] = src[srow + x]
+            }
+        }
+        (out, nw, nh)
+    } else if deg == 180u16 {
+        let total = w * h
+        let out: Vec<u8> = Vec.with_capacity<u8>(total)
+        for i in 0..total {
+            out.push(src[total - 1u64 - i])
+        }
+        (out, w, h)
+    } else if deg == 270u16 {
+        let nw = h
+        let nh = w
+        let out: Vec<u8> = Vec.filled<u8>(nw * nh, 0u8)
+        for y in 0..h {
+            let srow = y * w
+            for x in 0..w {
+                out[(w - 1u64 - x) * nw + y] = src[srow + x]
+            }
+        }
+        (out, nw, nh)
+    } else {
+        (clone_bytes(src), w, h)
+    }
+}
+
+/// Fast path for crop / flip / rotate that transforms each frame's own sub-rectangle
+/// directly in `u8` index space without full-screen canvas compositing.
+/// Mathematically exact for all disposal modes (0..3) and both GCT and LCT frames.
+@overflow(wrap)
+priv fn try_transform_subrects_direct(gif: GifFile, spec: TransformSpec) -> Option<GifFile> fails { GifError } {
+    let sw = gif.screen.width.to_u64()
+    let sh = gif.screen.height.to_u64()
+    let cur_sw = sw
+    let cur_sh = sh
+
+    if spec.crop is .Some(cr) {
+        if cr.w == 0u64 || cr.h == 0u64 || cr.x >= cur_sw || cr.y >= cur_sh
+            || cr.x + cr.w > cur_sw || cr.y + cr.h > cur_sh {
+            fail .InvalidCrop
+        }
+        cur_sw = cr.w
+        cur_sh = cr.h
+    }
+    let out_sw = if spec.rotate_deg == 90u16 || spec.rotate_deg == 270u16 { cur_sh } else { cur_sw }
+    let out_sh = if spec.rotate_deg == 90u16 || spec.rotate_deg == 270u16 { cur_sw } else { cur_sh }
+
+    // Pre-check that crop doesn't completely clip out any frame
+    if spec.crop is .Some(cr) {
+        let cr_x2 = cr.x + cr.w
+        let cr_y2 = cr.y + cr.h
+        for frame in gif.frames {
+            let fx1 = frame.left.to_u64()
+            let fy1 = frame.top.to_u64()
+            let fx2 = fx1 + frame.width.to_u64()
+            let fy2 = fy1 + frame.height.to_u64()
+            let ix1 = if fx1 > cr.x { fx1 } else { cr.x }
+            let iy1 = if fy1 > cr.y { fy1 } else { cr.y }
+            let ix2 = if fx2 < cr_x2 { fx2 } else { cr_x2 }
+            let iy2 = if fy2 < cr_y2 { fy2 } else { cr_y2 }
+            if ix2 <= ix1 || iy2 <= iy1 {
+                return .None
+            }
+        }
+    }
+
+    let dec_scratch = LzwDecodeScratch.new()
+    let enc_scratch = LzwEncodeScratch.new()
+    let dec_out: Vec<u8> = []
+    let out_frames: Vec<Frame> = Vec.with_capacity<Frame>(gif.frames.len())
+
+    for frame in gif.frames {
+        let fl = frame.left.to_u64()
+        let ft = frame.top.to_u64()
+        let fw = frame.width.to_u64()
+        let fh = frame.height.to_u64()
+        let total = fw * fh
+        let inter = decode_frame_into(frame, mut dec_scratch, mut dec_out)?
+        let raw_idx: [u8] = if frame.interlaced { inter.view_of() } else { dec_out.view_of()[0..total] }
+
+        let buf: Vec<u8> = clone_bytes(raw_idx)
+        let nl = fl
+        let nt = ft
+        let nw = fw
+        let nh = fh
+
+        if spec.crop is .Some(cr) {
+            let cr_x2 = cr.x + cr.w
+            let cr_y2 = cr.y + cr.h
+            let fx2 = nl + nw
+            let fy2 = nt + nh
+            let ix1 = if nl > cr.x { nl } else { cr.x }
+            let iy1 = if nt > cr.y { nt } else { cr.y }
+            let ix2 = if fx2 < cr_x2 { fx2 } else { cr_x2 }
+            let iy2 = if fy2 < cr_y2 { fy2 } else { cr_y2 }
+            let cw = ix2 - ix1
+            let ch = iy2 - iy1
+            if cw != nw || ch != nh {
+                buf = crop_u8(buf.view_of(), nw, ix1 - nl, iy1 - nt, cw, ch)
+            }
+            nl = ix1 - cr.x
+            nt = iy1 - cr.y
+            nw = cw
+            nh = ch
+        }
+
+        if spec.flip_h {
+            buf = flip_h_u8(buf.view_of(), nw, nh)
+            nl = cur_sw - nl - nw
+        }
+        if spec.flip_v {
+            buf = flip_v_u8(buf.view_of(), nw, nh)
+            nt = cur_sh - nt - nh
+        }
+        if spec.rotate_deg == 90u16 {
+            let (rot, rw, rh) = rotate_u8(buf.view_of(), nw, nh, 90u16)
+            buf = rot
+            let old_l = nl
+            let old_t = nt
+            let old_h = nh
+            nl = cur_sh - old_t - old_h
+            nt = old_l
+            nw = rw
+            nh = rh
+        } else if spec.rotate_deg == 180u16 {
+            let (rot, rw, rh) = rotate_u8(buf.view_of(), nw, nh, 180u16)
+            buf = rot
+            nl = cur_sw - nl - nw
+            nt = cur_sh - nt - nh
+            nw = rw
+            nh = rh
+        } else if spec.rotate_deg == 270u16 {
+            let (rot, rw, rh) = rotate_u8(buf.view_of(), nw, nh, 270u16)
+            buf = rot
+            let old_l = nl
+            let old_t = nt
+            let old_w = nw
+            nl = old_t
+            nt = cur_sw - old_l - old_w
+            nw = rw
+            nh = rh
+        }
+
+        let min_cs = frame.image_data.lzw_min_code_size
+        let raw_sub = lzw_encode_sub_blocks_reuse(min_cs, buf.view_of(), mut enc_scratch)?
+        out_frames.push(make_frame(
+            nl.to_u16(), nt.to_u16(), nw.to_u16(), nh.to_u16(),
+            false, frame.sorted,
+            move clone_color_table_opt(frame.local_color_table),
+            frame.gce,
+            frame.leading_extensions.view_of(),
+            min_cs, move raw_sub,
+        ))
+    }
+
+    .Some(GifFile {
+        version: gif.version,
+        screen: ScreenDescriptor {
+            width: out_sw.to_u16(),
+            height: out_sh.to_u16(),
+            color_resolution: gif.screen.color_resolution,
+            sorted: gif.screen.sorted,
+            bg_color_index: gif.screen.bg_color_index,
+            pixel_aspect_ratio: gif.screen.pixel_aspect_ratio,
+            global_color_table: clone_color_table_opt(gif.screen.global_color_table),
+        },
+        loop_count: gif.loop_count,
+        frames: out_frames,
+        trailing_extensions: clone_extensions(gif.trailing_extensions.view_of()),
+    })
+}
+
 /// Applies crop, crop-transparency, flip, rotate, and resize/scale to `gif`.
 pub fn apply_transforms(
     gif: GifFile,
@@ -751,6 +969,12 @@ pub fn apply_transforms(
     let has_resize = match spec.resize {
         .None => false,
         _ => true,
+    }
+    // Direct sub-rect u8 fast path for crop / flip / rotate (no canvas compositing!)
+    if !has_resize && !spec.crop_transparency && spec.resize_colors.is_none() {
+        if try_transform_subrects_direct(gif, spec)? is .Some(fast_res) {
+            return fast_res
+        }
     }
     let use_indexed = !has_resize && spec.resize_colors.is_none() && can_use_indexed(gif)
     let rendered = if use_indexed {
@@ -927,11 +1151,13 @@ pub fn apply_transforms(
         }
     }
 
-    // Reuse PaletteLut for frames sharing the GCT
+    // Reuse PaletteLut + RgbCache for frames sharing the GCT (matches gifsicle's default --resize behavior)
     let cached_gct_lut: Option<PaletteLut> = match out_gct {
         .Some(g) => if g.len() > 0 && g.len() <= 256 { .Some(PaletteLut.from_colors(g.colors.view_of())) } else { .None },
         .None => .None,
     }
+    let resize_single_gct = has_resize && spec.resize_colors.is_none() && can_use_indexed(gif)
+    let gct_map_cache = RgbCache.new()
 
     for rf in rendered {
         let ht = has_transparent_pixel(rf.pixels.view_of())
@@ -944,7 +1170,14 @@ pub fn apply_transforms(
             let mapped_gct: Option<(ColorTable, Vec<u8>, Option<u8>)> = match (out_gct, cached_gct_lut) {
                 (.Some(g), .Some(glut)) => match try_map_with_lut(rf.pixels.view_of(), glut, g.len(), ht, rf.preferred_trans) {
                     .Some((mbuf, mti)) => .Some((clone_color_table(g), mbuf, mti)),
-                    .None => .None,
+                    .None => {
+                        if resize_single_gct && !ht {
+                            let mapped = map_and_dither_reuse(rf.pixels.view_of(), cur_w, cur_h, g.colors.view_of(), dither, .None, glut, mut gct_map_cache)
+                            .Some((clone_color_table(g), mapped, .None))
+                        } else {
+                            .None
+                        }
+                    },
                 },
                 _ => .None,
             }
