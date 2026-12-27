@@ -313,81 +313,201 @@ priv fn kernel_weight(x_in: f64, method: ResizeMethod) -> f64 {
     }
 }
 
-priv fn resample_rgba_method(src: [u32], sw: u64, sh: u64, dw: u64, dh: u64, method: ResizeMethod) -> Vec<u32> {
-    if sw == dw && sh == dh {
-        return clone_u32_vec(src)
+priv struct AxisWeights {
+    starts: Vec<u64>
+    counts: Vec<u64>
+    table_off: Vec<u64>
+    weights: Vec<f64>
+}
+
+priv struct ResampleScratch {
+    tmp_r: Vec<f64>
+    tmp_g: Vec<f64>
+    tmp_b: Vec<f64>
+    tmp_a: Vec<f64>
+    tmp_w: Vec<f64>
+    acc_r: Vec<f64>
+    acc_g: Vec<f64>
+    acc_b: Vec<f64>
+    acc_a: Vec<f64>
+    acc_w: Vec<f64>
+}
+
+priv fn ResampleScratch.new() -> ResampleScratch {
+    ResampleScratch {
+        tmp_r: [], tmp_g: [], tmp_b: [], tmp_a: [], tmp_w: [],
+        acc_r: [], acc_g: [], acc_b: [], acc_a: [], acc_w: [],
     }
-    if method == .Sample {
-        let out: Vec<u32> = Vec.with_capacity<u32>(dw * dh)
-        for dy in 0..dh {
-            let sy = (dy * sh) / dh
-            let srow = sy * sw
-            for dx in 0..dw {
-                let sx = (dx * sw) / dw
-                out.push(src[srow + sx])
-            }
-        }
-        return out
-    }
-    if method == .Box || method == .Mix {
-        return resample_rgba(src, sw, sh, dw, dh, method == .Box)
-    }
-    // Separable-style windowed kernel resampling (Catrom, Mitchell, Lanczos2, Lanczos3)
+}
+
+priv fn build_kernel_axis_weights(src_len: u64, dst_len: u64, method: ResizeMethod) -> AxisWeights {
     let radius: f64 = if method == .Lanczos3 { 3.0 } else { 2.0 }
-    let sw_f = sw.to_f64()
-    let sh_f = sh.to_f64()
-    let dw_f = dw.to_f64()
-    let dh_f = dh.to_f64()
-    let scale_x = if dw < sw { sw_f / dw_f } else { 1.0 }
-    let scale_y = if dh < sh { sh_f / dh_f } else { 1.0 }
-    let rad_x = radius * scale_x
-    let rad_y = radius * scale_y
-    let out: Vec<u32> = Vec.with_capacity<u32>(dw * dh)
+    let src_f = src_len.to_f64()
+    let dst_f = dst_len.to_f64()
+    let scale = if dst_len < src_len { src_f / dst_f } else { 1.0 }
+    let rad = radius * scale
+    let starts: Vec<u64> = Vec.with_capacity<u64>(dst_len)
+    let counts: Vec<u64> = Vec.with_capacity<u64>(dst_len)
+    let table_off: Vec<u64> = Vec.with_capacity<u64>(dst_len)
+    let weights: Vec<f64> = Vec.with_capacity<f64>(dst_len * (rad.to_u64() * 2u64 + 3u64))
 
-    for dy in 0..dh {
-        let cy = (dy.to_f64() + 0.5) * sh_f / dh_f - 0.5
-        let y0_i = (cy - rad_y).to_i64()
-        let y1_i = (cy + rad_y + 1.0).to_i64()
-        let y0 = if y0_i < 0i64 { 0u64 } else { y0_i.to_u64() }
-        let y1 = if y1_i >= sh.to_i64() { sh } else { (y1_i + 1i64).to_u64() }
+    for d in 0..dst_len {
+        let c = (d.to_f64() + 0.5) * src_f / dst_f - 0.5
+        let s0_i = (c - rad).to_i64()
+        let s1_i = (c + rad + 1.0).to_i64()
+        let s0 = if s0_i < 0i64 { 0u64 } else { s0_i.to_u64() }
+        let s1 = if s1_i >= src_len.to_i64() { src_len } else { (s1_i + 1i64).to_u64() }
+        let off = weights.len()
+        for s in s0..s1 {
+            weights.push(kernel_weight((s.to_f64() - c) / scale, method))
+        }
+        starts.push(s0)
+        counts.push(if s1 > s0 { s1 - s0 } else { 0u64 })
+        table_off.push(off)
+    }
+    AxisWeights { starts, counts, table_off, weights }
+}
+
+priv fn build_box_axis_weights(src_len: u64, dst_len: u64) -> AxisWeights {
+    let src_f = src_len.to_f64()
+    let dst_f = dst_len.to_f64()
+    let starts: Vec<u64> = Vec.with_capacity<u64>(dst_len)
+    let counts: Vec<u64> = Vec.with_capacity<u64>(dst_len)
+    let table_off: Vec<u64> = Vec.with_capacity<u64>(dst_len)
+    let weights: Vec<f64> = Vec.with_capacity<f64>(dst_len * (src_len / dst_len + 3u64))
+
+    for d in 0..dst_len {
+        let s0_f = d.to_f64() * src_f / dst_f
+        let s1_f = (d + 1u64).to_f64() * src_f / dst_f
+        let s0 = s0_f.to_u64()
+        let s1_raw = s1_f.to_u64()
+        let s1 = if s1_raw.to_f64() < s1_f { s1_raw + 1u64 } else { s1_raw }
+        let s_end = if s1 < src_len { s1 } else { src_len }
+        let off = weights.len()
+        for s in s0..s_end {
+            let sf = s.to_f64()
+            let w_lo = if sf > s0_f { sf } else { s0_f }
+            let w_hi = if sf + 1.0 < s1_f { sf + 1.0 } else { s1_f }
+            weights.push(w_hi - w_lo)
+        }
+        starts.push(s0)
+        counts.push(if s_end > s0 { s_end - s0 } else { 0u64 })
+        table_off.push(off)
+    }
+    AxisWeights { starts, counts, table_off, weights }
+}
+
+priv fn apply_separable_resample(
+    src: [u32],
+    sw: u64,
+    sh: u64,
+    dw: u64,
+    dh: u64,
+    xw: AxisWeights,
+    yw: AxisWeights,
+    mut scratch: ResampleScratch,
+) -> Vec<u32> {
+    let mid_len = sh * dw
+    if scratch.tmp_r.len() < mid_len {
+        scratch.tmp_r = Vec.filled<f64>(mid_len, 0.0)
+        scratch.tmp_g = Vec.filled<f64>(mid_len, 0.0)
+        scratch.tmp_b = Vec.filled<f64>(mid_len, 0.0)
+        scratch.tmp_a = Vec.filled<f64>(mid_len, 0.0)
+        scratch.tmp_w = Vec.filled<f64>(mid_len, 0.0)
+    }
+    if scratch.acc_r.len() < dw {
+        scratch.acc_r = Vec.filled<f64>(dw, 0.0)
+        scratch.acc_g = Vec.filled<f64>(dw, 0.0)
+        scratch.acc_b = Vec.filled<f64>(dw, 0.0)
+        scratch.acc_a = Vec.filled<f64>(dw, 0.0)
+        scratch.acc_w = Vec.filled<f64>(dw, 0.0)
+    }
+
+    // Pass 1: horizontal 1D resampling (sh x sw -> sh x dw)
+    for y in 0..sh {
+        let srow = y * sw
+        let mrow = y * dw
         for dx in 0..dw {
-            let cx = (dx.to_f64() + 0.5) * sw_f / dw_f - 0.5
-            let x0_i = (cx - rad_x).to_i64()
-            let x1_i = (cx + rad_x + 1.0).to_i64()
-            let x0 = if x0_i < 0i64 { 0u64 } else { x0_i.to_u64() }
-            let x1 = if x1_i >= sw.to_i64() { sw } else { (x1_i + 1i64).to_u64() }
-
-            let sum_r = 0.0
-            let sum_g = 0.0
-            let sum_b = 0.0
-            let sum_a = 0.0
-            let sum_w = 0.0
-            for sy in y0..y1 {
-                let wy = kernel_weight((sy.to_f64() - cy) / scale_y, method)
-                if wy == 0.0 { continue }
-                let srow = sy * sw
-                for sx in x0..x1 {
-                    let wx = kernel_weight((sx.to_f64() - cx) / scale_x, method)
-                    let wt = wx * wy
-                    sum_w = sum_w + wt
-                    let px = src[srow + sx]
-                    if px != TRANSPARENT_PX {
-                        sum_a = sum_a + wt
-                        sum_r = sum_r + ((px >> 16) & 0xFFu32).to_f64() * wt
-                        sum_g = sum_g + ((px >> 8) & 0xFFu32).to_f64() * wt
-                        sum_b = sum_b + (px & 0xFFu32).to_f64() * wt
-                    }
+            let x0 = xw.starts[dx]
+            let cnt = xw.counts[dx]
+            let off = xw.table_off[dx]
+            let sr = 0.0
+            let sg = 0.0
+            let sb = 0.0
+            let sa = 0.0
+            let sw_acc = 0.0
+            for t in 0..cnt {
+                let wx = xw.weights[off + t]
+                if wx == 0.0 { continue }
+                sw_acc = sw_acc + wx
+                let px = src[srow + x0 + t]
+                if px != TRANSPARENT_PX {
+                    sa = sa + wx
+                    sr = sr + ((px >> 16) & 0xFFu32).to_f64() * wx
+                    sg = sg + ((px >> 8) & 0xFFu32).to_f64() * wx
+                    sb = sb + (px & 0xFFu32).to_f64() * wx
                 }
             }
+            let mi = mrow + dx
+            scratch.tmp_r[mi] = sr
+            scratch.tmp_g[mi] = sg
+            scratch.tmp_b[mi] = sb
+            scratch.tmp_a[mi] = sa
+            scratch.tmp_w[mi] = sw_acc
+        }
+    }
+
+    // Pass 2: vertical 1D resampling (sh x dw -> dh x dw), row-major for cache locality
+    let out: Vec<u32> = Vec.with_capacity<u32>(dw * dh)
+    for dy in 0..dh {
+        for dx in 0..dw {
+            scratch.acc_r[dx] = 0.0
+            scratch.acc_g[dx] = 0.0
+            scratch.acc_b[dx] = 0.0
+            scratch.acc_a[dx] = 0.0
+            scratch.acc_w[dx] = 0.0
+        }
+        let y0 = yw.starts[dy]
+        let cnt = yw.counts[dy]
+        let off = yw.table_off[dy]
+        for t in 0..cnt {
+            let wy = yw.weights[off + t]
+            if wy == 0.0 { continue }
+            let mrow = (y0 + t) * dw
+            for dx in 0..dw {
+                let mi = mrow + dx
+                scratch.acc_r[dx] = scratch.acc_r[dx] + scratch.tmp_r[mi] * wy
+                scratch.acc_g[dx] = scratch.acc_g[dx] + scratch.tmp_g[mi] * wy
+                scratch.acc_b[dx] = scratch.acc_b[dx] + scratch.tmp_b[mi] * wy
+                scratch.acc_a[dx] = scratch.acc_a[dx] + scratch.tmp_a[mi] * wy
+                scratch.acc_w[dx] = scratch.acc_w[dx] + scratch.tmp_w[mi] * wy
+            }
+        }
+        for dx in 0..dw {
+            let sum_w = scratch.acc_w[dx]
+            let sum_a = scratch.acc_a[dx]
             if sum_w <= 0.0 || sum_a < sum_w * 0.5 {
                 out.push(TRANSPARENT_PX)
             } else {
                 out.push(pack_rgb(Rgb {
-                    r: clamp_u8_f64(sum_r / sum_a),
-                    g: clamp_u8_f64(sum_g / sum_a),
-                    b: clamp_u8_f64(sum_b / sum_a),
+                    r: clamp_u8_f64(scratch.acc_r[dx] / sum_a),
+                    g: clamp_u8_f64(scratch.acc_g[dx] / sum_a),
+                    b: clamp_u8_f64(scratch.acc_b[dx] / sum_a),
                 }))
             }
+        }
+    }
+    out
+}
+
+priv fn resample_rgba_sample(src: [u32], sw: u64, sh: u64, dw: u64, dh: u64) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity<u32>(dw * dh)
+    for dy in 0..dh {
+        let sy = (dy * sh) / dh
+        let srow = sy * sw
+        for dx in 0..dw {
+            let sx = (dx * sw) / dw
+            out.push(src[srow + sx])
         }
     }
     out
@@ -524,7 +644,16 @@ pub fn apply_transforms(
     }
     let sw = gif.screen.width.to_u64()
     let sh = gif.screen.height.to_u64()
-    let rendered = render_rgba_frames(gif)?
+    let has_resize = match spec.resize {
+        .None => false,
+        _ => true,
+    }
+    let use_indexed = !has_resize && spec.resize_colors.is_none() && can_use_indexed(gif)
+    let rendered = if use_indexed {
+        render_indexed_frames(gif)?
+    } else {
+        render_rgba_frames(gif)?
+    }
 
     let cur_w = sw
     let cur_h = sh
@@ -590,23 +719,115 @@ pub fn apply_transforms(
         cur_h = next_h
     }
 
-    // 5. Resize / scale
+    // 5. Resize / scale (precompute separable weight tables once and share across all frames)
     let (dst_w, dst_h) = resolve_resize_dims(cur_w, cur_h, spec.resize)?
     if dst_w > 65535u64 || dst_h > 65535u64 {
         fail .InvalidResize
     }
     if dst_w != cur_w || dst_h != cur_h {
-        for rf in mut rendered {
-            rf.pixels = resample_rgba_method(rf.pixels.view_of(), cur_w, cur_h, dst_w, dst_h, spec.resize_method)
+        let r_method = spec.resize_method
+        if r_method == .Sample {
+            for rf in mut rendered {
+                rf.pixels = resample_rgba_sample(rf.pixels.view_of(), cur_w, cur_h, dst_w, dst_h)
+            }
+        } else if r_method == .Box || (r_method == .Mix && dst_w < cur_w && dst_h < cur_h) {
+            let xw = build_box_axis_weights(cur_w, dst_w)
+            let yw = build_box_axis_weights(cur_h, dst_h)
+            let rscratch = ResampleScratch.new()
+            for rf in mut rendered {
+                rf.pixels = apply_separable_resample(rf.pixels.view_of(), cur_w, cur_h, dst_w, dst_h, xw, yw, mut rscratch)
+            }
+        } else if r_method == .Mix {
+            for rf in mut rendered {
+                rf.pixels = resample_rgba(rf.pixels.view_of(), cur_w, cur_h, dst_w, dst_h, false)
+            }
+        } else {
+            let xw = build_kernel_axis_weights(cur_w, dst_w, r_method)
+            let yw = build_kernel_axis_weights(cur_h, dst_h, r_method)
+            let rscratch = ResampleScratch.new()
+            for rf in mut rendered {
+                rf.pixels = apply_separable_resample(rf.pixels.view_of(), cur_w, cur_h, dst_w, dst_h, xw, yw, mut rscratch)
+            }
         }
         cur_w = dst_w
         cur_h = dst_h
     }
 
-    // 6. Re-encode transformed frames (lossless if <= 256/255 colors, else quantize)
+    // 6. Re-encode transformed frames (indexed fast path for single-GCT non-resized GIFs)
     let out_gct = clone_color_table_opt(gif.screen.global_color_table)
     let enc_scratch = LzwEncodeScratch.new()
     let out_frames: Vec<Frame> = Vec.with_capacity<Frame>(rendered.len())
+
+    if use_indexed {
+        if out_gct is .Some(gct) {
+            let gct_len = gct.len()
+            let min_cs = min_code_size_for_colors(gct_len)
+            let idx_buf: Vec<u8> = Vec.with_capacity<u8>(cur_w * cur_h)
+            let used_buf: Vec<bool> = Vec.filled<bool>(gct_len, false)
+            for rf in rendered {
+                match pack_indexed_u32_to_u8(rf.pixels.view_of(), gct_len, rf.preferred_trans, mut idx_buf, mut used_buf) {
+                    .Some(ti) => {
+                        let ht = ti.is_some()
+                        let raw_sub = lzw_encode_sub_blocks_reuse(min_cs, idx_buf.view_of(), mut enc_scratch)?
+                        out_frames.push(make_frame(
+                            0u16, 0u16, cur_w.to_u16(), cur_h.to_u16(), false, false,
+                            .None,
+                            make_gce_opt(rf.delay_cs, if ht { 2u8 } else { 0u8 }, rf.user_input, ti),
+                            rf.leading_extensions.view_of(),
+                            min_cs, move raw_sub,
+                        ))
+                    },
+                    .None => {
+                        // Fallback when all GCT entries are opaque and frame also needs transparency
+                        let gcols = gct.colors.view_of()
+                        let plen = rf.pixels.len()
+                        let rgba: Vec<u32> = Vec.with_capacity<u32>(plen)
+                        for p in 0..plen {
+                            let px = rf.pixels[p]
+                            if px == TRANSPARENT_PX {
+                                rgba.push(TRANSPARENT_PX)
+                            } else {
+                                let iu = (px & 0xFFu32).to_u64()
+                                rgba.push(if iu < gcols.len() { pack_rgb(gcols[iu]) } else { 0xFF000000u32 })
+                            }
+                        }
+                        let (ct, idx, ti) = build_palette_and_indices(rgba.view_of(), rf.preferred_ct, rf.preferred_trans)
+                        let ht = ti.is_some()
+                        let f_min_cs = min_code_size_for_colors(ct.len())
+                        let raw_sub = lzw_encode_sub_blocks_reuse(f_min_cs, idx.view_of(), mut enc_scratch)?
+                        out_frames.push(make_frame(
+                            0u16, 0u16, cur_w.to_u16(), cur_h.to_u16(), false, false,
+                            move .Some(ct),
+                            make_gce_opt(rf.delay_cs, if ht { 2u8 } else { 0u8 }, rf.user_input, ti),
+                            rf.leading_extensions.view_of(),
+                            f_min_cs, move raw_sub,
+                        ))
+                    },
+                }
+            }
+            return GifFile {
+                version: gif.version,
+                screen: ScreenDescriptor {
+                    width: cur_w.to_u16(),
+                    height: cur_h.to_u16(),
+                    color_resolution: gif.screen.color_resolution,
+                    sorted: gif.screen.sorted,
+                    bg_color_index: gif.screen.bg_color_index,
+                    pixel_aspect_ratio: gif.screen.pixel_aspect_ratio,
+                    global_color_table: out_gct,
+                },
+                loop_count: gif.loop_count,
+                frames: out_frames,
+                trailing_extensions: clone_extensions(gif.trailing_extensions.view_of()),
+            }
+        }
+    }
+
+    // Reuse PaletteLut for frames sharing the GCT
+    let cached_gct_lut: Option<PaletteLut> = match out_gct {
+        .Some(g) => if g.len() > 0 && g.len() <= 256 { .Some(PaletteLut.from_colors(g.colors.view_of())) } else { .None },
+        .None => .None,
+    }
 
     for rf in rendered {
         let ht = has_transparent_pixel(rf.pixels.view_of())
@@ -615,8 +836,38 @@ pub fn apply_transforms(
             .Some(rc) if rc < max_lim && rc >= 1u64 => rc,
             _ => max_lim,
         }
-        let (ct, idx, ti): (ColorTable, Vec<u8>, Option<u8>) = if spec.resize_colors.is_none() && has_at_most_opaque_colors(rf.pixels.view_of(), limit) {
-            build_palette_and_indices(rf.pixels.view_of(), rf.preferred_ct, rf.preferred_trans)
+        let (ct, idx, ti): (ColorTable, Vec<u8>, Option<u8>) = if spec.resize_colors.is_none() {
+            let mapped_gct: Option<(ColorTable, Vec<u8>, Option<u8>)> = match (out_gct, cached_gct_lut) {
+                (.Some(g), .Some(glut)) => match try_map_with_lut(rf.pixels.view_of(), glut, g.len(), ht, rf.preferred_trans) {
+                    .Some((mbuf, mti)) => .Some((clone_color_table(g), mbuf, mti)),
+                    .None => .None,
+                },
+                _ => .None,
+            }
+            match mapped_gct {
+                .Some(res) => res,
+                .None => {
+                    if has_at_most_opaque_colors(rf.pixels.view_of(), limit) {
+                        build_palette_and_indices(rf.pixels.view_of(), rf.preferred_ct, rf.preferred_trans)
+                    } else {
+                        let qct = quantize_colors(rf.pixels.view_of(), limit, color_method)
+                        let pal = qct.colors
+                        let ti_opt: Option<u8> = if ht {
+                            let t = pal.len().to_u8()
+                            pal.push(Rgb { r: 0u8, g: 0u8, b: 0u8 })
+                            .Some(t)
+                        } else {
+                            .None
+                        }
+                        if pal.len() < 2u64 {
+                            pal.push(Rgb { r: 0u8, g: 0u8, b: 0u8 })
+                        }
+                        let full_ct = ColorTable { colors: pal }
+                        let mapped = map_and_dither(rf.pixels.view_of(), cur_w, cur_h, full_ct, dither, ti_opt)
+                        (full_ct, mapped, ti_opt)
+                    }
+                },
+            }
         } else {
             let qct = quantize_colors(rf.pixels.view_of(), limit, color_method)
             let pal = qct.colors

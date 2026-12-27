@@ -491,22 +491,116 @@ pub fn reduce_gif_colors(gif: GifFile, target_colors: u64, dither: bool, method:
     res
 }
 
-/// Encodes an RGBA frame using lossy LZW-friendly run/repeat matching with damped
-/// horizontal error diffusion. Keeps the original sub-blocks if lossy output is larger.
-pub fn lossy_encode_sub_blocks(
-    pixels: [u32],
+priv struct RgbCache {
+    keys: Vec<u32>
+    vals: Vec<u8>
+}
+
+priv fn RgbCache.new() -> RgbCache {
+    RgbCache {
+        keys: Vec.filled<u32>(4096u64, 0u32),
+        vals: Vec.filled<u8>(4096u64, 0u8),
+    }
+}
+
+priv fn RgbCache.clear(mut c: RgbCache) {
+    for i in 0..4096u64 {
+        c.keys[i] = 0u32
+    }
+}
+
+@overflow(wrap)
+priv fn nearest_rgb_cached(
+    cols: [Rgb],
+    packed: u32,
+    r: u8,
+    g: u8,
+    b: u8,
+    skip_idx: Option<u8>,
+    mut cache: RgbCache,
+) -> u64 {
+    let slot: u64 = ((packed * 2654435761u32) >> 20).to_u64() & 4095u64
+    if cache.keys[slot] == packed {
+        return cache.vals[slot].to_u64()
+    }
+    let res = nearest_rgb(cols, r, g, b, skip_idx)
+    cache.keys[slot] = packed
+    cache.vals[slot] = res.to_u8()
+    res
+}
+
+@overflow(wrap)
+priv fn nearest_rgb_gamma_cached(
+    cols: [Rgb],
+    packed: u32,
+    r: u8,
+    g: u8,
+    b: u8,
+    skip_idx: Option<u8>,
+    glut: [i32],
+    mut cache: RgbCache,
+) -> u64 {
+    let slot: u64 = ((packed * 2654435761u32) >> 20).to_u64() & 4095u64
+    if cache.keys[slot] == packed {
+        return cache.vals[slot].to_u64()
+    }
+    let res = nearest_rgb_gamma(cols, r, g, b, skip_idx, glut)
+    cache.keys[slot] = packed
+    cache.vals[slot] = res.to_u8()
+    res
+}
+
+priv fn is_gray_ramp(cols: [Rgb]) -> bool {
+    if cols.len() != 256u64 {
+        return false
+    }
+    for i in 0..256u64 {
+        let v = i.to_u8()
+        let c = cols[i]
+        if c.r != v || c.g != v || c.b != v {
+            return false
+        }
+    }
+    true
+}
+
+priv fn build_gray_nearest_lut(glut: [i32]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(256u64)
+    for t in 0..256i64 {
+        let best_i: u8 = 0u8
+        let best_d: i64 = 1_000_000_000i64
+        for v in 0..256u64 {
+            let diff = glut[v].to_i64() - t
+            let d = diff * diff
+            if d < best_d {
+                best_d = d
+                best_i = v.to_u8()
+                if d == 0i64 {
+                    break
+                }
+            }
+        }
+        out.push(best_i)
+    }
+    out
+}
+
+priv fn lossy_encode_indices(
+    src_idx: [u8],
     width: u64,
     height: u64,
-    ct: ColorTable,
+    cols: [Rgb],
     trans_idx: Option<u8>,
     lossiness: u64,
+    lut: PaletteLut,
+    mut cache: RgbCache,
     mut enc_scratch: LzwEncodeScratch,
 ) -> Vec<u8> fails { GifError } {
     let n = width * height
-    let cols = ct.colors.view_of()
+    let cols_len = cols.len()
     let out_idx: Vec<u8> = Vec.filled<u8>(n, 0u8)
     let ti_u8 = trans_idx ?? 0u8
-    // Squared RGB distance budget per pixel scaled from lossiness
+    let has_trans = trans_idx.is_some()
     let thresh: i64 = (lossiness.to_i64() * lossiness.to_i64()) / 8i64
 
     for y in 0..height {
@@ -517,8 +611,8 @@ pub fn lossy_encode_sub_blocks(
         let prev_idx: i64 = -1i64
         for x in 0..width {
             let p = row + x
-            let px = pixels[p]
-            if px == TRANSPARENT_PX {
+            let b_idx = src_idx[p]
+            if has_trans && b_idx == ti_u8 {
                 out_idx[p] = ti_u8
                 er = 0i32
                 eg = 0i32
@@ -526,19 +620,40 @@ pub fn lossy_encode_sub_blocks(
                 prev_idx = -1i64
                 continue
             }
-            let tr = clamp_i32(rgb_r(px) + er, 0i32, 255i32)
-            let tg = clamp_i32(rgb_g(px) + eg, 0i32, 255i32)
-            let tb = clamp_i32(rgb_b(px) + eb, 0i32, 255i32)
+            let bu = b_idx.to_u64()
+            let src_c = if bu < cols_len { cols[bu] } else { Rgb { r: 0u8, g: 0u8, b: 0u8 } }
+            let tr = clamp_i32(src_c.r.to_i32() + er, 0i32, 255i32)
+            let tg = clamp_i32(src_c.g.to_i32() + eg, 0i32, 255i32)
+            let tb = clamp_i32(src_c.b.to_i32() + eb, 0i32, 255i32)
 
-            let best_u = nearest_rgb(cols, tr.to_u8(), tg.to_u8(), tb.to_u8(), trans_idx)
-            let best_d = rgb_dist_sq(tr, tg, tb, cols[best_u])
-
-            let chosen_u = best_u
+            let prev_d: i64 = 1_000_000_000i64
+            let chosen_u: u64 = 0u64
+            let reused_prev = false
             if prev_idx >= 0i64 {
                 let pu = prev_idx.to_u64()
-                let prev_d = rgb_dist_sq(tr, tg, tb, cols[pu])
-                if prev_d <= best_d + thresh {
+                prev_d = rgb_dist_sq(tr, tg, tb, cols[pu])
+                if prev_d <= thresh {
                     chosen_u = pu
+                    reused_prev = true
+                }
+            }
+            if !reused_prev {
+                let best_u: u64 = if er == 0i32 && eg == 0i32 && eb == 0i32 && bu < cols_len {
+                    bu
+                } else {
+                    let packed = 0xFF000000u32 | (tr.to_u32() << 16) | (tg.to_u32() << 8) | tb.to_u32()
+                    let exact = lut.lookup(packed)
+                    if exact >= 0 {
+                        exact.to_u64()
+                    } else {
+                        nearest_rgb_cached(cols, packed, tr.to_u8(), tg.to_u8(), tb.to_u8(), trans_idx, mut cache)
+                    }
+                }
+                let best_d = rgb_dist_sq(tr, tg, tb, cols[best_u])
+                chosen_u = if prev_idx >= 0i64 && prev_d <= best_d + thresh {
+                    prev_idx.to_u64()
+                } else {
+                    best_u
                 }
             }
 
@@ -551,7 +666,7 @@ pub fn lossy_encode_sub_blocks(
         }
     }
 
-    let min_cs = min_code_size_for_colors(ct.len())
+    let min_cs = min_code_size_for_colors(cols_len)
     lzw_encode_sub_blocks_reuse(min_cs, out_idx.view_of(), mut enc_scratch)?
 }
 
@@ -564,32 +679,49 @@ pub fn apply_lossy(gif: GifFile, lossiness: u64) -> GifFile fails { GifError } {
     let enc_scratch = LzwEncodeScratch.new()
     let dec_out: Vec<u8> = []
     let out_frames: Vec<Frame> = Vec.with_capacity<Frame>(gif.frames.len())
+    let gct_cache = RgbCache.new()
+    let gct_lut: Option<PaletteLut> = .None
+    let gct_lut_ti: Option<u8> = .None
+    let gct_lut_valid = false
+    let lct_cache = RgbCache.new()
 
     for frame in gif.frames {
-        let ct = match active_color_table(frame, gif.screen.global_color_table) {
-            .Some(c) => c,
-            .None => fail .NoColorTable,
-        }
         let gce = gce_or_default(frame.gce, 0u8)
         let fw = frame.width.to_u64()
         let fh = frame.height.to_u64()
         let total = fw * fh
         let inter = decode_frame_into(frame, mut dec_scratch, mut dec_out)?
         let idx: [u8] = if frame.interlaced { inter.view_of() } else { dec_out.view_of()[0..total] }
-        let cols = ct.colors.view_of()
-        let rgba: Vec<u32> = Vec.with_capacity<u32>(total)
-        for p in 0..total {
-            let b = idx[p]
-            if gce.transparent_index == .Some(b) {
-                rgba.push(TRANSPARENT_PX)
-            } else {
-                let bu = b.to_u64()
-                rgba.push(if bu < cols.len() { pack_rgb(cols[bu]) } else { 0xFF000000u32 })
-            }
+
+        let lossy_sub: Vec<u8> = match frame.local_color_table {
+            .Some(lct) => {
+                let lcols = lct.colors.view_of()
+                let lut = PaletteLut.from_colors_skip(lcols, gce.transparent_index)
+                lct_cache.clear()
+                lossy_encode_indices(idx, fw, fh, lcols, gce.transparent_index, lossiness, lut, mut lct_cache, mut enc_scratch)?
+            },
+            .None => {
+                let gct = match gif.screen.global_color_table {
+                    .Some(c) => c,
+                    .None => fail .NoColorTable,
+                }
+                let gcols = gct.colors.view_of()
+                if !gct_lut_valid || gct_lut_ti != gce.transparent_index {
+                    gct_lut = .Some(PaletteLut.from_colors_skip(gcols, gce.transparent_index))
+                    gct_lut_ti = gce.transparent_index
+                    gct_lut_valid = true
+                    gct_cache.clear()
+                }
+                let .Some(lut) = gct_lut else { fail .NoColorTable }
+                lossy_encode_indices(idx, fw, fh, gcols, gce.transparent_index, lossiness, lut, mut gct_cache, mut enc_scratch)?
+            },
         }
-        let lossy_sub = lossy_encode_sub_blocks(rgba.view_of(), fw, fh, ct, gce.transparent_index, lossiness, mut enc_scratch)?
+        let ct_len = match frame.local_color_table {
+            .Some(lct) => lct.len(),
+            .None => match gif.screen.global_color_table { .Some(g) => g.len(), .None => 2u64 },
+        }
         if lossy_sub.len() < frame.image_data.raw_sub_blocks.len() {
-            let min_cs = min_code_size_for_colors(ct.len())
+            let min_cs = min_code_size_for_colors(ct_len)
             out_frames.push(make_frame(
                 frame.left, frame.top, frame.width, frame.height, false, frame.sorted,
                 move clone_color_table_opt(frame.local_color_table),
@@ -757,8 +889,11 @@ pub fn apply_use_colormap(
     let glut = build_gamma_lut(gamma)
     let use_gamma = gamma != 1.0 && gamma > 0.0 && gamma == gamma
     let src_cols = cmap.colors.view_of()
+    let is_gray = is_gray_ramp(src_cols)
+    let gray_lut: Vec<u8> = if is_gray && use_gamma { build_gray_nearest_lut(glut.view_of()) } else { [] }
+    let cmap_cache = RgbCache.new()
 
-    // Map each frame to cmap indices (with optional gamma-aware distance / Floyd-Steinberg)
+    // Map each frame to cmap indices (with O(1) gray shortcut, RGB cache, or Floyd-Steinberg)
     let mapped_frames: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(rendered.len())
     let used: Vec<bool> = Vec.filled<bool>(src_cols.len(), false)
     for rf in rendered {
@@ -767,20 +902,49 @@ pub fn apply_use_colormap(
         } else {
             let n = sw * sh
             let buf: Vec<u8> = Vec.filled<u8>(n, 0u8)
-            for i in 0..n {
-                let px = rf.pixels[i]
-                if px == TRANSPARENT_PX {
-                    buf[i] = 0u8
-                } else {
-                    let r = rgb_r(px).to_u8()
-                    let g = rgb_g(px).to_u8()
-                    let b = rgb_b(px).to_u8()
-                    let best = if use_gamma {
-                        nearest_rgb_gamma(src_cols, r, g, b, .None, glut.view_of())
-                    } else {
-                        nearest_rgb(src_cols, r, g, b, .None)
+            if is_gray {
+                if use_gamma {
+                    for i in 0..n {
+                        let px = rf.pixels[i]
+                        if px == TRANSPARENT_PX {
+                            buf[i] = 0u8
+                        } else {
+                            let r = ((px >> 16) & 0xFFu32).to_u64()
+                            let g = ((px >> 8) & 0xFFu32).to_u64()
+                            let b = (px & 0xFFu32).to_u64()
+                            let t = ((glut[r] + glut[g] + glut[b] + 1i32) / 3i32).to_u64()
+                            buf[i] = gray_lut[t]
+                        }
                     }
-                    buf[i] = best.to_u8()
+                } else {
+                    for i in 0..n {
+                        let px = rf.pixels[i]
+                        if px == TRANSPARENT_PX {
+                            buf[i] = 0u8
+                        } else {
+                            let r = (px >> 16) & 0xFFu32
+                            let g = (px >> 8) & 0xFFu32
+                            let b = px & 0xFFu32
+                            buf[i] = ((r + g + b + 1u32) / 3u32).to_u8()
+                        }
+                    }
+                }
+            } else {
+                for i in 0..n {
+                    let px = rf.pixels[i]
+                    if px == TRANSPARENT_PX {
+                        buf[i] = 0u8
+                    } else {
+                        let r = rgb_r(px).to_u8()
+                        let g = rgb_g(px).to_u8()
+                        let b = rgb_b(px).to_u8()
+                        let best = if use_gamma {
+                            nearest_rgb_gamma_cached(src_cols, px, r, g, b, .None, glut.view_of(), mut cmap_cache)
+                        } else {
+                            nearest_rgb_cached(src_cols, px, r, g, b, .None, mut cmap_cache)
+                        }
+                        buf[i] = best.to_u8()
+                    }
                 }
             }
             buf
@@ -953,15 +1117,14 @@ test "map_and_dither preserves transparency and produces valid indices" {
     assert idx[3] != 2u8
 }
 
-test "lossy_encode_sub_blocks shrinks noisy gradient monotonically" {
+test "lossy_encode_indices shrinks noisy gradient monotonically" {
     let w = 64u64
     let h = 32u64
     let cols: Vec<Rgb> = Vec.with_capacity<Rgb>(64)
     for i in 0..64u64 {
         cols.push(Rgb { r: (i * 4u64).to_u8(), g: (i * 4u64).to_u8(), b: (i * 4u64).to_u8() })
     }
-    let ct = ColorTable { colors: cols }
-    let pixels: Vec<u32> = Vec.with_capacity<u32>(w * h)
+    let idx_buf: Vec<u8> = Vec.with_capacity<u8>(w * h)
     let seed: u64 = 1234567u64
     for y in 0..h {
         for x in 0..w {
@@ -969,14 +1132,15 @@ test "lossy_encode_sub_blocks shrinks noisy gradient monotonically" {
             let noise = (seed >> 16) % 13u64
             let base = (x * 48u64) / w + (y * 12u64) / h
             let idx = if base + noise > 63u64 { 63u64 } else { base + noise }
-            let v = (idx * 4u64).to_u8()
-            pixels.push(pack_rgb(Rgb { r: v, g: v, b: v }))
+            idx_buf.push(idx.to_u8())
         }
     }
+    let lut = PaletteLut.from_colors_skip(cols.view_of(), .None)
+    let cache = RgbCache.new()
     let s = LzwEncodeScratch.new()
-    let b0 = lossy_encode_sub_blocks(pixels.view_of(), w, h, ct, .None, 0u64, mut s)?
-    let b40 = lossy_encode_sub_blocks(pixels.view_of(), w, h, ct, .None, 40u64, mut s)?
-    let b120 = lossy_encode_sub_blocks(pixels.view_of(), w, h, ct, .None, 120u64, mut s)?
+    let b0 = lossy_encode_indices(idx_buf.view_of(), w, h, cols.view_of(), .None, 0u64, lut, mut cache, mut s)?
+    let b40 = lossy_encode_indices(idx_buf.view_of(), w, h, cols.view_of(), .None, 40u64, lut, mut cache, mut s)?
+    let b120 = lossy_encode_indices(idx_buf.view_of(), w, h, cols.view_of(), .None, 120u64, lut, mut cache, mut s)?
     assert b40.len() < b0.len()
     assert b120.len() < b40.len()
 }
