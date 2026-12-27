@@ -85,11 +85,37 @@ priv fn format_explode_path(base: str, index: u64) -> str {
     s
 }
 
-priv fn run_post_ops(g: gif.GifFile, opts: cli.Options) -> gif.GifFile fails { gif.GifError } {
+priv fn verbose_log(enabled: bool, prefix: str, path: str) needs { std.sys.Stdio } {
+    if !enabled {
+        return
+    }
+    let line = "bgifsicle: "
+    line.push(prefix)
+    line.push(path)
+    std.sys.Stdio.eprintln(line)
+}
+
+priv fn format_explode_name_path(base: str, frame: gif.Frame, index: u64) -> str {
+    if frame.name() is .Some(nm) {
+        if !nm.is_empty() {
+            let s = base.clone()
+            s.push_byte(0x2Eu8)
+            s.push(nm)
+            return s
+        }
+    }
+    format_explode_path(base, index)
+}
+
+priv fn run_post_ops(move g: gif.GifFile, opts: cli.Options, cmap: Option<gif.ColorTable>) -> gif.GifFile fails { gif.GifError } {
+    cli.apply_change_colors(mut g, opts.change_colors.view_of())
     let cur = gif.apply_transforms(g, opts.transform, opts.color_method, opts.dither)?
-    let cur2 = match opts.colors {
-        .Some(n) => gif.reduce_gif_colors(cur, n, opts.dither, opts.color_method)?,
-        .None => cur,
+    let cur2 = match cmap {
+        .Some(cm) => gif.apply_use_colormap(cur, cm, opts.use_exact_colormap, opts.dither, opts.gamma)?,
+        .None => match opts.colors {
+            .Some(n) => gif.reduce_gif_colors(cur, n, opts.dither, opts.color_method)?,
+            .None => cur,
+        },
     }
     let cur3 = match opts.lossy {
         .Some(l) if l > 0u64 => gif.apply_lossy(cur2, l)?,
@@ -107,10 +133,15 @@ priv fn prepare_explode_frames(
     edit_opts: cli.Options,
     opt_mode: gif.OptimizeMode,
     keep_empty: bool,
+    by_name: bool,
     mut prepared: Vec<(str, Vec<u8>)>,
 ) fails { cli.CliError, gif.GifError } {
     for fi in selected {
-        let out_path = format_explode_path(path, fi)
+        let out_path = if by_name {
+            format_explode_name_path(path, source_gif.frames[fi], fi)
+        } else {
+            format_explode_path(path, fi)
+        }
         let s = cli.apply_single_frame(source_gif, fi, edits, comments, edit_opts)?
         let final_s = if opt_mode != .None && opt_mode != .Unoptimize {
             gif.apply_optimize(s, opt_mode, keep_empty)?
@@ -126,12 +157,13 @@ priv fn build_and_encode(
     specs: [cli.InputSpec],
     action_gifs: [Vec<gif.GifFile>],
     opts: cli.Options,
+    cmap: Option<gif.ColorTable>,
 ) -> Vec<u8> fails { cli.CliError, gif.GifError } {
     let base = cli.apply_ops_with_actions(decoded, specs, action_gifs, opts)?
-    gif.encode_gif(run_post_ops(base, opts)?)
+    gif.encode_gif(run_post_ops(move base, opts, cmap)?)
 }
 
-priv fn run_info(decoded: [gif.GifFile], specs: [cli.InputSpec], to_stderr: bool) -> u8 needs { std.sys.Stdio } {
+priv fn run_info(decoded: [gif.GifFile], specs: [cli.InputSpec], to_stderr: bool, flags: cli.InfoFlags) -> u8 needs { std.sys.Stdio } {
     for i in 0..decoded.len() {
         let label = if specs[i].path == "-" { "<stdin>" } else { specs[i].path }
         let selected = try {
@@ -139,7 +171,7 @@ priv fn run_info(decoded: [gif.GifFile], specs: [cli.InputSpec], to_stderr: bool
         } catch {
             cli.CliError { msg } => return die_ctx(label, msg),
         }
-        let info_text = cli.format_info(label, decoded[i], selected)
+        let info_text = cli.format_info_ex(label, decoded[i], selected, flags)
         try {
             if to_stderr {
                 std.sys.Stdio.write_err_bytes(info_text)?
@@ -153,12 +185,12 @@ priv fn run_info(decoded: [gif.GifFile], specs: [cli.InputSpec], to_stderr: bool
     0u8
 }
 
-priv fn run_batch(decoded: [gif.GifFile], specs: [cli.InputSpec], action_gifs: [Vec<gif.GifFile>], opts: cli.Options) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+priv fn run_batch(decoded: [gif.GifFile], specs: [cli.InputSpec], action_gifs: [Vec<gif.GifFile>], opts: cli.Options, cmap: Option<gif.ColorTable>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let prepared: Vec<(str, Vec<u8>)> = Vec.with_capacity<(str, Vec<u8>)>(decoded.len())
     for i in 0..decoded.len() {
         let path = specs[i].path
         let encoded = try {
-            build_and_encode(decoded[i..(i + 1)], specs[i..(i + 1)], action_gifs, opts)?
+            build_and_encode(decoded[i..(i + 1)], specs[i..(i + 1)], action_gifs, opts, cmap)?
         } catch {
             cli.CliError { msg } => return die_ctx(path, msg),
             e => return die_ctx(path, e.message()),
@@ -167,6 +199,7 @@ priv fn run_batch(decoded: [gif.GifFile], specs: [cli.InputSpec], action_gifs: [
     }
     for item in move prepared {
         let (path, encoded) = item
+        verbose_log(opts.verbose, "writing ", path)
         try {
             write_batch_atomic(path, encoded)?
         } catch {
@@ -176,19 +209,21 @@ priv fn run_batch(decoded: [gif.GifFile], specs: [cli.InputSpec], action_gifs: [
     0u8
 }
 
-priv fn run_explode(decoded: [gif.GifFile], specs: [cli.InputSpec], action_gifs: [Vec<gif.GifFile>], opts: cli.Options) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+priv fn run_explode(decoded: [gif.GifFile], specs: [cli.InputSpec], action_gifs: [Vec<gif.GifFile>], opts: cli.Options, cmap: Option<gif.ColorTable>, by_name: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let prepared: Vec<(str, Vec<u8>)> = []
     let no_edit_opts = cli.Options.default()
     let has_post = !opts.transform.is_empty() || opts.colors.is_some() || opts.lossy.is_some()
+        || cmap.is_some() || !opts.change_colors.is_empty()
     for i in 0..decoded.len() {
         let path = specs[i].path
         try {
             let needs_full = !opts.actions.is_empty() || opts.optimize == .Unoptimize || has_post
                 || !specs[i].frame_edits.is_empty() || !specs[i].frame_comments.is_empty()
+                || !specs[i].frame_extensions.is_empty()
             if needs_full {
                 let single_spec: [cli.InputSpec; 1] = [cli.InputSpec {
                     path: path.clone(),
-                    frame_specs: if !opts.actions.is_empty() || !specs[i].frame_edits.is_empty() || !specs[i].frame_comments.is_empty() {
+                    frame_specs: if !opts.actions.is_empty() || !specs[i].frame_edits.is_empty() || !specs[i].frame_comments.is_empty() || !specs[i].frame_extensions.is_empty() {
                         specs[i].frame_specs.clone()
                     } else {
                         []
@@ -203,6 +238,8 @@ priv fn run_explode(decoded: [gif.GifFile], specs: [cli.InputSpec], action_gifs:
                     frame_edits: specs[i].frame_edits.clone(),
                     comments: cli.clone_strs(specs[i].comments.view_of()),
                     frame_comments: specs[i].frame_comments.clone(),
+                    extensions: gif.clone_extensions(specs[i].extensions.view_of()),
+                    frame_extensions: specs[i].frame_extensions.clone(),
                 }]
                 let base = cli.apply_ops_with_actions(decoded[i..(i + 1)], single_spec, action_gifs, opts)?
                 let post_opts = cli.Options.default()
@@ -210,20 +247,23 @@ priv fn run_explode(decoded: [gif.GifFile], specs: [cli.InputSpec], action_gifs:
                 post_opts.colors = opts.colors
                 post_opts.color_method = opts.color_method
                 post_opts.dither = opts.dither
+                post_opts.gamma = opts.gamma
+                post_opts.use_exact_colormap = opts.use_exact_colormap
+                post_opts.change_colors = opts.change_colors.clone()
                 post_opts.lossy = opts.lossy
                 post_opts.optimize = if opts.optimize == .Unoptimize { .Unoptimize } else { .None }
-                let src = run_post_ops(base, post_opts)?
-                let sel = if !opts.actions.is_empty() || !specs[i].frame_edits.is_empty() || !specs[i].frame_comments.is_empty() {
+                let src = run_post_ops(move base, post_opts, cmap)?
+                let sel = if !opts.actions.is_empty() || !specs[i].frame_edits.is_empty() || !specs[i].frame_comments.is_empty() || !specs[i].frame_extensions.is_empty() {
                     let all: Vec<u64> = Vec.with_capacity<u64>(src.frames.len())
                     for k in 0..src.frames.len() { all.push(k) }
                     all
                 } else {
                     cli.select_frame_indices_for_gif(specs[i].frame_specs.view_of(), src.frames.view_of())?
                 }
-                prepare_explode_frames(src, path, sel, cli.FrameEdits.default(), [], no_edit_opts, opts.optimize, opts.keep_empty, mut prepared)?
+                prepare_explode_frames(src, path, sel, cli.FrameEdits.default(), [], no_edit_opts, opts.optimize, opts.keep_empty, by_name, mut prepared)?
             } else {
                 let sel = cli.select_frame_indices_for_gif(specs[i].frame_specs.view_of(), decoded[i].frames.view_of())?
-                prepare_explode_frames(decoded[i], path, sel, specs[i].edits, specs[i].comments.view_of(), opts, opts.optimize, opts.keep_empty, mut prepared)?
+                prepare_explode_frames(decoded[i], path, sel, specs[i].edits, specs[i].comments.view_of(), opts, opts.optimize, opts.keep_empty, by_name, mut prepared)?
             }
         } catch {
             cli.CliError { msg } => return die_ctx(path, msg),
@@ -232,6 +272,7 @@ priv fn run_explode(decoded: [gif.GifFile], specs: [cli.InputSpec], action_gifs:
     }
     for item in move prepared {
         let (out_path, encoded) = item
+        verbose_log(opts.verbose, "writing ", out_path)
         try {
             std.sys.Fs.write(out_path, encoded)?
         } catch {
@@ -241,13 +282,35 @@ priv fn run_explode(decoded: [gif.GifFile], specs: [cli.InputSpec], action_gifs:
     0u8
 }
 
-priv fn load_input_gifs(specs: [cli.InputSpec], info_only: bool) -> Option<Vec<gif.GifFile>> needs { std.sys.Fs, std.sys.Stdio } {
+priv fn load_input_gifs(specs: [cli.InputSpec], info_only: bool, verbose: bool) -> Option<Vec<gif.GifFile>> needs { std.sys.Fs, std.sys.Stdio } {
     let out: Vec<gif.GifFile> = Vec.with_capacity<gif.GifFile>(specs.len())
     for spec in specs {
+        verbose_log(verbose, "reading ", spec.path)
         let .Some(g) = load_gif(spec.path, info_only) else { return .None }
         out.push(g)
     }
     .Some(out)
+}
+
+priv fn resolve_colormap(name_opt: Option<str>, verbose: bool) -> Option<Option<gif.ColorTable>> needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(name) = name_opt else { return .Some(.None) }
+    if gif.builtin_colormap(name) is .Some(ct) {
+        return .Some(.Some(ct))
+    }
+    verbose_log(verbose, "reading colormap ", name)
+    let .Some(g) = load_gif(name, true) else { return .None }
+    match g.screen.global_color_table {
+        .Some(gct) => .Some(.Some(gct)),
+        .None => {
+            if !g.frames.is_empty() {
+                if g.frames[0].local_color_table is .Some(lct) {
+                    return .Some(.Some(gif.clone_color_table(lct)))
+                }
+            }
+            let _ = die_ctx(name, "no color table found")
+            .None
+        },
+    }
 }
 
 priv fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
@@ -266,7 +329,7 @@ priv fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         }
     }
 
-    let info_only = opts.info_count == 1
+    let info_only = opts.info_count == 1 && !opts.info_flags.size_info
     let inputs_spec: Vec<cli.InputSpec> = if opts.inputs.is_empty() {
         [cli.InputSpec {
             path: "-",
@@ -277,13 +340,16 @@ priv fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
             frame_edits: [],
             comments: cli.clone_strs(opts.pending_comments.view_of()),
             frame_comments: [],
+            extensions: gif.clone_extensions(opts.pending_extensions.view_of()),
+            frame_extensions: [],
         }]
     } else {
         opts.inputs
     }
 
-    if opts.mode == .Some(.Batch) || opts.mode == .Some(.Explode) {
-        let mname = if opts.mode == .Some(.Batch) { "--batch" } else { "--explode" }
+    let is_explode = opts.mode == .Some(.Explode) || opts.mode == .Some(.ExplodeByName)
+    if opts.mode == .Some(.Batch) || is_explode {
+        let mname = if opts.mode == .Some(.Batch) { "--batch" } else if opts.mode == .Some(.ExplodeByName) { "--explode-by-name" } else { "--explode" }
         if opts.output_path.is_some() {
             return die_ctx(mname, "conflicts with -o")
         }
@@ -294,7 +360,7 @@ priv fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         }
     }
 
-    let .Some(decoded_gifs) = load_input_gifs(inputs_spec.view_of(), info_only) else { return 1u8 }
+    let .Some(decoded_gifs) = load_input_gifs(inputs_spec.view_of(), info_only, opts.verbose) else { return 1u8 }
     let action_gifs: Vec<Vec<gif.GifFile>> = Vec.with_capacity<Vec<gif.GifFile>>(opts.actions.len())
     if !info_only {
         for act in opts.actions {
@@ -304,28 +370,32 @@ priv fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
                 .InsertBefore { target: _, inputs: ins } => ins.view_of(),
                 .Replace { targets: _, inputs: ins } => ins.view_of(),
             }
-            let .Some(group) = load_input_gifs(act_inputs, false) else { return 1u8 }
+            let .Some(group) = load_input_gifs(act_inputs, false, opts.verbose) else { return 1u8 }
             action_gifs.push(group)
         }
     }
 
     if opts.info_count > 0 {
-        let rc = run_info(decoded_gifs.view_of(), inputs_spec.view_of(), opts.info_count >= 2)
+        let rc = run_info(decoded_gifs.view_of(), inputs_spec.view_of(), opts.info_count >= 2, opts.info_flags)
         if rc != 0u8 || opts.info_count == 1 {
             return rc
         }
     }
 
+    let .Some(cmap) = resolve_colormap(opts.use_colormap, opts.verbose) else { return 1u8 }
+
     match opts.mode {
-        .Some(.Batch) => run_batch(decoded_gifs.view_of(), inputs_spec.view_of(), action_gifs.view_of(), opts),
-        .Some(.Explode) => run_explode(decoded_gifs.view_of(), inputs_spec.view_of(), action_gifs.view_of(), opts),
+        .Some(.Batch) => run_batch(decoded_gifs.view_of(), inputs_spec.view_of(), action_gifs.view_of(), opts, cmap),
+        .Some(.Explode) => run_explode(decoded_gifs.view_of(), inputs_spec.view_of(), action_gifs.view_of(), opts, cmap, false),
+        .Some(.ExplodeByName) => run_explode(decoded_gifs.view_of(), inputs_spec.view_of(), action_gifs.view_of(), opts, cmap, true),
         _ => {
             let encoded = try {
-                build_and_encode(decoded_gifs.view_of(), inputs_spec.view_of(), action_gifs.view_of(), opts)?
+                build_and_encode(decoded_gifs.view_of(), inputs_spec.view_of(), action_gifs.view_of(), opts, cmap)?
             } catch {
                 cli.CliError { msg } => return die(msg),
                 e => return die(e.message()),
             }
+            verbose_log(opts.verbose, "writing ", opts.output_path ?? "<stdout>")
             try {
                 write_output(opts.output_path, encoded)?
                 0u8

@@ -129,6 +129,14 @@ priv fn apply_frame_edits(mut frame: bgifsicle.gif.Frame, gct: Option<bgifsicle.
         frame.leading_extensions = filter_extensions(frame.leading_extensions, edits)
     }
 
+    if edits.interlace is .Some(want_inter) {
+        try {
+            bgifsicle.gif.set_frame_interlaced(mut frame, want_inter)?
+        } catch {
+            e => fail CliError { msg: e.message() },
+        }
+    }
+
     if edits.position_x is .Some(px) {
         frame.left = px
     }
@@ -233,11 +241,76 @@ priv fn expand_bounds(fw_val: u16, fh_val: u16, left: u16, top: u16, mut max_w: 
     if fh > max_h { max_h = fh }
 }
 
+priv fn prepend_frame_extensions(mut frame: bgifsicle.gif.Frame, exts: [bgifsicle.gif.ExtensionBlock]) {
+    if exts.is_empty() {
+        return
+    }
+    let combined: Vec<bgifsicle.gif.ExtensionBlock> = bgifsicle.gif.clone_extensions(exts)
+    for existing in frame.leading_extensions {
+        combined.push(bgifsicle.gif.clone_extension(existing))
+    }
+    frame.leading_extensions = combined
+}
+
+priv fn change_color_in_table(mut ct: bgifsicle.gif.ColorTable, src: ColorSpec, dst: ColorSpec) {
+    let n = ct.colors.len()
+    if n == 0u64 {
+        return
+    }
+    let dst_rgb: bgifsicle.gif.Rgb = match dst {
+        .Rgb { r, g, b } => bgifsicle.gif.Rgb { r, g, b },
+        .Index(idx) => {
+            let iu = idx.to_u64()
+            if iu < n { ct.colors[iu] } else { return }
+        },
+    }
+    match src {
+        .Index(idx) => {
+            let iu = idx.to_u64()
+            if iu < n { ct.colors[iu] = dst_rgb }
+        },
+        .Rgb { r, g, b } => {
+            let target = bgifsicle.gif.Rgb { r, g, b }
+            for i in 0..n {
+                if ct.colors[i] == target {
+                    ct.colors[i] = dst_rgb
+                }
+            }
+        },
+    }
+}
+
+/// Applies all `--change-color C1 C2` replacements across global and local color tables.
+pub fn apply_change_colors(mut gif: bgifsicle.gif.GifFile, pairs: [(ColorSpec, ColorSpec)]) {
+    if pairs.is_empty() {
+        return
+    }
+    if gif.screen.global_color_table is .Some(gct) {
+        let ct = bgifsicle.gif.clone_color_table(gct)
+        for pair in pairs {
+            let (c1, c2) = pair
+            change_color_in_table(mut ct, c1, c2)
+        }
+        gif.screen.global_color_table = .Some(ct)
+    }
+    for f in mut gif.frames {
+        if f.local_color_table is .Some(lct) {
+            let ct = bgifsicle.gif.clone_color_table(lct)
+            for pair in pairs {
+                let (c1, c2) = pair
+                change_color_in_table(mut ct, c1, c2)
+            }
+            f.local_color_table = .Some(ct)
+        }
+    }
+}
+
 priv struct SelectedFrame {
     fi: u64
     name: Option<str>
     edits: FrameEdits
     comments: Vec<str>
+    extensions: Vec<bgifsicle.gif.ExtensionBlock>
 }
 
 priv fn select_frames_with_edits(
@@ -254,6 +327,7 @@ priv fn select_frames_with_edits(
                 name: .None,
                 edits: fallback_edits,
                 comments: [],
+                extensions: [],
             })
         }
         return out
@@ -269,6 +343,7 @@ priv fn select_frames_with_edits(
                 name: if i == 0 { sp.name.clone() } else { .None },
                 edits: base_edits,
                 comments: if i == 0 { clone_strs(sp.comments.view_of()) } else { [] },
+                extensions: if i == 0 { bgifsicle.gif.clone_extensions(sp.extensions.view_of()) } else { [] },
             })
         }
         return out
@@ -276,6 +351,7 @@ priv fn select_frames_with_edits(
     let fnames = sp.frame_names.view_of()
     let fedits = sp.frame_edits.view_of()
     let fcomments = sp.frame_comments.view_of()
+    let fexts = sp.frame_extensions.view_of()
     let out: Vec<SelectedFrame> = []
     for si in 0..fspecs.len() {
         let matched = select_frame_indices_for_gif([fspecs[si].clone()], frames)?
@@ -298,12 +374,20 @@ priv fn select_frames_with_edits(
         } else {
             []
         }
+        let ex: [bgifsicle.gif.ExtensionBlock] = if si < fexts.len() && !fexts[si].is_empty() {
+            fexts[si].view_of()
+        } else if si == 0 {
+            sp.extensions.view_of()
+        } else {
+            []
+        }
         for mi in 0..matched.len() {
             out.push(SelectedFrame {
                 fi: matched[mi],
                 name: if mi == 0 { nm.clone() } else { .None },
                 edits: ed,
                 comments: if mi == 0 { clone_strs(cm) } else { [] },
+                extensions: if mi == 0 { bgifsicle.gif.clone_extensions(ex) } else { [] },
             })
         }
     }
@@ -360,6 +444,9 @@ priv fn collect_frames_from_inputs(
             }
             if !entry.comments.is_empty() {
                 prepend_frame_comments(mut frame, entry.comments.view_of())
+            }
+            if !entry.extensions.is_empty() {
+                prepend_frame_extensions(mut frame, entry.extensions.view_of())
             }
             expand_bounds(frame.width, frame.height, frame.left, frame.top, mut max_w, mut max_h)
             result.push(frame)

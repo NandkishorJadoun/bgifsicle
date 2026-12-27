@@ -241,6 +241,36 @@ pub fn deinterlace(width: u64, height: u64, src: [u8]) -> Vec<u8> {
     out
 }
 
+/// Converts linear top-to-bottom rows into GIF 4-pass interlaced row order.
+pub fn interlace(width: u64, height: u64, src: [u8]) -> Vec<u8> {
+    if width == 0 || height == 0 {
+        return []
+    }
+    let total = width * height
+    let out: Vec<u8> = Vec.filled<u8>(total, 0u8)
+    let starts: [u64; 4] = [0, 4, 2, 1]
+    let steps: [u64; 4] = [8, 8, 4, 2]
+    let dst_row: u64 = 0
+    for p in 0..4u64 {
+        let row: u64 = starts[p]
+        let step: u64 = steps[p]
+        while row < height {
+            let s_off = row * width
+            if s_off >= src.len() {
+                return out
+            }
+            let d_off = dst_row * width
+            let copy_len = if s_off + width <= src.len() { width } else { src.len() - s_off }
+            for x in 0..copy_len {
+                out[d_off + x] = src[s_off + x]
+            }
+            dst_row = dst_row + 1
+            row = row + step
+        }
+    }
+    out
+}
+
 test "decode_gif handles GCE with trailing sub-block" {
     // 1x1 GIF89a with a GCE of block_len=4 followed by a 2-byte trailing sub-block
     let raw: Vec<u8> = [

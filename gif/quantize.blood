@@ -612,6 +612,309 @@ pub fn clone_frames(frames: [Frame]) -> Vec<Frame> {
     out
 }
 
+/// Natural log approximation for `x > 0` (range reduction + atanh series).
+priv fn ln_f64(x: f64) -> f64 {
+    if x <= 0.0 {
+        return -1000.0
+    }
+    let v = x
+    let k: i64 = 0i64
+    let ln2 = 0.6931471805599453
+    while v > 1.5 {
+        v = v * 0.5
+        k = k + 1i64
+    }
+    while v < 0.75 {
+        v = v * 2.0
+        k = k - 1i64
+    }
+    let t = (v - 1.0) / (v + 1.0)
+    let t2 = t * t
+    let term = t
+    let sum = t
+    for i in 1..12u64 {
+        term = term * t2
+        sum = sum + term / (2u64 * i + 1u64).to_f64()
+    }
+    2.0 * sum + k.to_f64() * ln2
+}
+
+/// Exponential approximation for `exp(x)`.
+priv fn exp_f64(x: f64) -> f64 {
+    let clamped = if x < -50.0 { -50.0 } else if x > 50.0 { 50.0 } else { x }
+    let term = 1.0
+    let sum = 1.0
+    for i in 1..28u64 {
+        term = term * clamped / i.to_f64()
+        sum = sum + term
+    }
+    sum
+}
+
+priv fn pow_unit(base: f64, exp: f64) -> f64 {
+    if base <= 0.0 {
+        0.0
+    } else if base >= 1.0 {
+        1.0
+    } else {
+        exp_f64(exp * ln_f64(base))
+    }
+}
+
+priv fn build_gamma_lut(gamma: f64) -> Vec<i32> {
+    let lut: Vec<i32> = Vec.with_capacity<i32>(256u64)
+    let g = if gamma <= 0.0 || gamma != gamma { 2.2 } else { gamma }
+    for i in 0..256u64 {
+        let v = pow_unit(i.to_f64() / 255.0, g) * 255.0 + 0.5
+        lut.push(clamp_i32(v.to_i32(), 0i32, 255i32))
+    }
+    lut
+}
+
+priv fn nearest_rgb_gamma(colors: [Rgb], r: u8, g: u8, b: u8, skip_idx: Option<u8>, glut: [i32]) -> u64 {
+    let lr = glut[r.to_u64()].to_i64()
+    let lg = glut[g.to_u64()].to_i64()
+    let lb = glut[b.to_u64()].to_i64()
+    let best_idx: u64 = 0u64
+    let best_dist: i64 = 1_000_000_000i64
+    for i in 0..colors.len() {
+        if skip_idx is .Some(sk) {
+            if i.to_u8() == sk {
+                continue
+            }
+        }
+        let c = colors[i]
+        let dr = glut[c.r.to_u64()].to_i64() - lr
+        let dg = glut[c.g.to_u64()].to_i64() - lg
+        let db = glut[c.b.to_u64()].to_i64() - lb
+        let d = dr * dr + dg * dg + db * db
+        if d < best_dist {
+            best_dist = d
+            best_idx = i
+            if d == 0i64 {
+                break
+            }
+        }
+    }
+    best_idx
+}
+
+/// Returns a built-in `gifsicle` colormap (`"web"`, `"gray"`, or `"bw"`).
+pub fn builtin_colormap(name: str) -> Option<ColorTable> {
+    if name == "web" {
+        let cols: Vec<Rgb> = Vec.with_capacity<Rgb>(216u64)
+        let steps: [u8; 6] = [0u8, 51u8, 102u8, 153u8, 204u8, 255u8]
+        for r in steps {
+            for g in steps {
+                for b in steps {
+                    cols.push(Rgb { r, g, b })
+                }
+            }
+        }
+        .Some(ColorTable { colors: cols })
+    } else if name == "gray" {
+        let cols: Vec<Rgb> = Vec.with_capacity<Rgb>(256u64)
+        for i in 0..256u64 {
+            let v = i.to_u8()
+            cols.push(Rgb { r: v, g: v, b: v })
+        }
+        .Some(ColorTable { colors: cols })
+    } else if name == "bw" {
+        .Some(ColorTable {
+            colors: [
+                Rgb { r: 0u8, g: 0u8, b: 0u8 },
+                Rgb { r: 255u8, g: 255u8, b: 255u8 },
+            ],
+        })
+    } else {
+        .None
+    }
+}
+
+/// Maps all frames of `gif` onto `cmap`.
+/// When `exact` is false, trims the output GCT to only the colors actually used.
+pub fn apply_use_colormap(
+    gif: GifFile,
+    cmap: ColorTable,
+    exact: bool,
+    dither: bool,
+    gamma: f64,
+) -> GifFile fails { GifError } {
+    if gif.frames.is_empty() {
+        return build_result_gif(gif, move .Some(clone_color_table(cmap)), move [])
+    }
+    let sw = gif.screen.width.to_u64()
+    let sh = gif.screen.height.to_u64()
+    let rendered = render_rgba_frames(gif)?
+    let any_trans = false
+    for rf in rendered {
+        if has_transparent_pixel(rf.pixels.view_of()) {
+            any_trans = true
+            break
+        }
+    }
+
+    let glut = build_gamma_lut(gamma)
+    let use_gamma = gamma != 1.0 && gamma > 0.0 && gamma == gamma
+    let src_cols = cmap.colors.view_of()
+
+    // Map each frame to cmap indices (with optional gamma-aware distance / Floyd-Steinberg)
+    let mapped_frames: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(rendered.len())
+    let used: Vec<bool> = Vec.filled<bool>(src_cols.len(), false)
+    for rf in rendered {
+        let idx = if dither {
+            map_and_dither(rf.pixels.view_of(), sw, sh, cmap, true, .None)
+        } else {
+            let n = sw * sh
+            let buf: Vec<u8> = Vec.filled<u8>(n, 0u8)
+            for i in 0..n {
+                let px = rf.pixels[i]
+                if px == TRANSPARENT_PX {
+                    buf[i] = 0u8
+                } else {
+                    let r = rgb_r(px).to_u8()
+                    let g = rgb_g(px).to_u8()
+                    let b = rgb_b(px).to_u8()
+                    let best = if use_gamma {
+                        nearest_rgb_gamma(src_cols, r, g, b, .None, glut.view_of())
+                    } else {
+                        nearest_rgb(src_cols, r, g, b, .None)
+                    }
+                    buf[i] = best.to_u8()
+                }
+            }
+            buf
+        }
+        for i in 0..(sw * sh) {
+            if rf.pixels[i] != TRANSPARENT_PX {
+                let bi = idx[i].to_u64()
+                if bi < used.len() { used[bi] = true }
+            }
+        }
+        mapped_frames.push(idx)
+    }
+
+    let out_colors: Vec<Rgb> = Vec.with_capacity<Rgb>(256u64)
+    let remap: Vec<u8> = Vec.filled<u8>(src_cols.len(), 0u8)
+    let trans_idx: Option<u8> = .None
+
+    if exact {
+        for i in 0..src_cols.len() {
+            out_colors.push(src_cols[i])
+            remap[i] = i.to_u8()
+        }
+        if any_trans {
+            let free: Option<u8> = loop (k: u64 = 0u64) {
+                if k >= used.len() { break .None }
+                if !used[k] { break .Some(k.to_u8()) }
+                continue(k + 1u64)
+            }
+            trans_idx = match free {
+                .Some(fi) => .Some(fi),
+                .None => {
+                    if out_colors.len() < 256u64 {
+                        let ti = out_colors.len().to_u8()
+                        out_colors.push(Rgb { r: 0u8, g: 0u8, b: 0u8 })
+                        .Some(ti)
+                    } else {
+                        .Some(0u8)
+                    }
+                },
+            }
+        }
+    } else {
+        for i in 0..src_cols.len() {
+            if used[i] {
+                remap[i] = out_colors.len().to_u8()
+                out_colors.push(src_cols[i])
+            }
+        }
+        if any_trans {
+            if out_colors.len() >= 256u64 {
+                trans_idx = .Some(255u8)
+            } else {
+                let ti = out_colors.len().to_u8()
+                out_colors.push(Rgb { r: 0u8, g: 0u8, b: 0u8 })
+                trans_idx = .Some(ti)
+            }
+        }
+    }
+    if out_colors.len() < 2u64 {
+        out_colors.reserve(2u64 - out_colors.len())
+        while out_colors.len() < 2u64 {
+            out_colors.push(Rgb { r: 0u8, g: 0u8, b: 0u8 })
+        }
+    }
+
+    let out_gct = ColorTable { colors: out_colors }
+    let out_gct_len = out_gct.len()
+    let min_cs = min_code_size_for_colors(out_gct_len)
+    let enc_scratch = LzwEncodeScratch.new()
+    let out_frames: Vec<Frame> = Vec.with_capacity<Frame>(rendered.len())
+
+    for fi in 0..rendered.len() {
+        let rf = rendered[fi]
+        let ht = has_transparent_pixel(rf.pixels.view_of())
+        let ti_opt: Option<u8> = if ht { trans_idx } else { .None }
+        let ti_u8 = ti_opt ?? 0u8
+        let src_idx = mapped_frames[fi].view_of()
+        let final_idx: Vec<u8> = Vec.filled<u8>(sw * sh, 0u8)
+        for p in 0..(sw * sh) {
+            if rf.pixels[p] == TRANSPARENT_PX {
+                final_idx[p] = ti_u8
+            } else {
+                let bi = src_idx[p].to_u64()
+                final_idx[p] = if bi < remap.len() { remap[bi] } else { 0u8 }
+            }
+        }
+        let raw_sub = lzw_encode_sub_blocks_reuse(min_cs, final_idx.view_of(), mut enc_scratch)?
+        out_frames.push(make_frame(
+            0u16, 0u16, gif.screen.width, gif.screen.height, false, false,
+            .None,
+            make_gce_opt(rf.delay_cs, if ht { 2u8 } else { 0u8 }, rf.user_input, ti_opt),
+            rf.leading_extensions.view_of(),
+            min_cs, move raw_sub,
+        ))
+    }
+
+    let res = build_result_gif(gif, move .Some(out_gct), move out_frames)
+    if res.screen.bg_color_index.to_u64() >= out_gct_len {
+        res.screen.bg_color_index = 0u8
+    }
+    res
+}
+
+/// Re-encodes a single frame to toggle interlacing on or off when needed.
+pub fn set_frame_interlaced(mut frame: Frame, want_interlaced: bool) fails { GifError } {
+    if frame.interlaced == want_interlaced {
+        return
+    }
+    let fw = frame.width.to_u64()
+    let fh = frame.height.to_u64()
+    let total = fw * fh
+    if total == 0u64 {
+        frame.interlaced = want_interlaced
+        return
+    }
+    let dec_scratch = LzwDecodeScratch.new()
+    let enc_scratch = LzwEncodeScratch.new()
+    let dec_out: Vec<u8> = Vec.filled<u8>(total, 0u8)
+    let decoded = lzw_decode_raw_into(frame.image_data.lzw_min_code_size, frame.image_data.raw_sub_blocks.view_of(), total, mut dec_scratch, mut dec_out)?
+    if decoded < total {
+        for i in decoded..total {
+            dec_out[i] = 0u8
+        }
+    }
+    let reordered: Vec<u8> = if want_interlaced {
+        interlace(fw, fh, dec_out.view_of()[0..total])
+    } else {
+        deinterlace(fw, fh, dec_out.view_of()[0..total])
+    }
+    let new_sub = lzw_encode_sub_blocks_reuse(frame.image_data.lzw_min_code_size, reordered.view_of(), mut enc_scratch)?
+    frame.interlaced = want_interlaced
+    frame.image_data.raw_sub_blocks = new_sub
+}
+
 test "quantize_colors median-cut reduces colors within limit" {
     let pixels: Vec<u32> = Vec.with_capacity<u32>(512)
     for i in 0..512u32 {

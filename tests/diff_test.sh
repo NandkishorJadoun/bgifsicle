@@ -371,6 +371,67 @@ if [[ -f "$FIXTURES_DIR/basic_meta.gif" ]]; then
             fail=$((fail + 1))
         fi
     done
+
+    for iflag in --cinfo --xinfo --sinfo; do
+        "$GIFSICLE" "$iflag" "$FIXTURES_DIR/basic_meta.gif" > "$tmp/g.if"
+        "$BGIFSICLE" "$iflag" "$FIXTURES_DIR/basic_meta.gif" > "$tmp/b.if"
+        if diff -u "$tmp/g.if" "$tmp/b.if" > "$tmp/diff.txt"; then
+            echo "PASS  [basic_meta.gif $iflag] matches gifsicle exactly"
+            pass=$((pass + 1))
+        else
+            echo "FAIL  [basic_meta.gif $iflag] differs from gifsicle:"
+            cat "$tmp/diff.txt"
+            fail=$((fail + 1))
+        fi
+    done
+
+    "$BGIFSICLE" -i "$FIXTURES_DIR/basic_meta.gif" -o "$tmp/b.int.gif"
+    "$GIFSICLE" -i "$FIXTURES_DIR/basic_meta.gif" -o "$tmp/g.int.gif"
+    if "$GIFSICLE" --info "$tmp/b.int.gif" | grep -q 'interlaced' && verify_pixels_and_timing "$tmp/g.int.gif" "$tmp/b.int.gif" 1; then
+        echo "PASS  [basic_meta.gif -i] interlaced pixels and timing match gifsicle"
+        pass=$((pass + 1))
+    else
+        echo "FAIL  [basic_meta.gif -i] mismatch"
+        fail=$((fail + 1))
+    fi
+
+    "$BGIFSICLE" --change-color '#FF0000' '#00FFFF' "$FIXTURES_DIR/basic_meta.gif" -o "$tmp/b.cc.gif"
+    if "$GIFSICLE" --cinfo "$tmp/b.cc.gif" | grep -q '#00FFFF'; then
+        echo "PASS  [basic_meta.gif --change-color] updated palette entry"
+        pass=$((pass + 1))
+    else
+        echo "FAIL  [basic_meta.gif --change-color] missing #00FFFF"
+        fail=$((fail + 1))
+    fi
+
+    "$BGIFSICLE" --use-exact-colormap bw "$FIXTURES_DIR/basic_meta.gif" -o "$tmp/b.bw.gif"
+    if "$GIFSICLE" --cinfo "$tmp/b.bw.gif" | grep -q '#FFFFFF'; then
+        echo "PASS  [basic_meta.gif --use-exact-colormap bw] validates"
+        pass=$((pass + 1))
+    else
+        echo "FAIL  [basic_meta.gif --use-exact-colormap bw] invalid palette"
+        fail=$((fail + 1))
+    fi
+
+    mkdir -p "$tmp/ebn"
+    cp "$FIXTURES_DIR/basic_meta.gif" "$tmp/ebn/anim.gif"
+    "$BGIFSICLE" -E "$tmp/ebn/anim.gif"
+    if [[ -f "$tmp/ebn/anim.gif.hero" && -f "$tmp/ebn/anim.gif.001" ]]; then
+        echo "PASS  [basic_meta.gif -E] wrote anim.gif.hero and anim.gif.001"
+        pass=$((pass + 1))
+    else
+        echo "FAIL  [basic_meta.gif -E] expected named explode files"
+        fail=$((fail + 1))
+    fi
+
+    "$BGIFSICLE" --app-extension MYAPP2.0 hello --extension 250 world "$FIXTURES_DIR/basic_meta.gif" -o "$tmp/b.ext.gif"
+    if "$GIFSICLE" --xinfo "$tmp/b.ext.gif" | grep -q "app 'MYAPP2.0'" && "$GIFSICLE" --xinfo "$tmp/b.ext.gif" | grep -q "0xFA"; then
+        echo "PASS  [basic_meta.gif --app-extension/--extension] validates in gifsicle --xinfo"
+        pass=$((pass + 1))
+    else
+        echo "FAIL  [basic_meta.gif --app-extension/--extension] missing extensions"
+        fail=$((fail + 1))
+    fi
 fi
 
 if [[ -f "$FIXTURES_DIR/interlaced.gif" ]]; then

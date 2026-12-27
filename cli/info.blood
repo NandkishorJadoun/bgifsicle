@@ -62,8 +62,129 @@ priv fn push_comment_escaped(mut out: str, ext: bgifsicle.gif.ExtensionBlock) {
     }
 }
 
-/// Formats GIF metadata in the style of `gifsicle 1.96 --info`, honoring selected frame indices.
-pub fn format_info(path: str, gif: bgifsicle.gif.GifFile, selected: [u64]) -> str {
+@derive(Copy)
+pub struct InfoFlags {
+    pub color_info: bool
+    pub extension_info: bool
+    pub size_info: bool
+}
+
+pub fn InfoFlags.default() -> InfoFlags {
+    InfoFlags { color_info: false, extension_info: false, size_info: false }
+}
+
+priv fn push_hex_byte(mut out: str, b: u8, upper: bool) {
+    let base: u8 = if upper { 0x41u8 } else { 0x61u8 }
+    let hi = (b >> 4) & 0x0Fu8
+    let lo = b & 0x0Fu8
+    out.push_byte(if hi < 10u8 { 0x30u8 + hi } else { base + (hi - 10u8) })
+    out.push_byte(if lo < 10u8 { 0x30u8 + lo } else { base + (lo - 10u8) })
+}
+
+priv fn push_pad_u64(mut out: str, n: u64, width: u64) {
+    let digits = if n >= 100u64 { 3u64 } else if n >= 10u64 { 2u64 } else { 1u64 }
+    let p = digits
+    while p < width {
+        out.push_byte(0x20u8)
+        p = p + 1u64
+    }
+    std.text.push_u64(mut out, n)
+}
+
+priv fn emit_color_table_entries(mut out: str, ct: bgifsicle.gif.ColorTable, indent: str) {
+    let n = ct.colors.len()
+    let i: u64 = 0u64
+    while i < n {
+        emit(mut out, indent)
+        emit(mut out, "| ")
+        let col: u64 = 0u64
+        while col < 4u64 && i < n {
+            if col > 0u64 {
+                emit(mut out, "     ")
+            }
+            push_pad_u64(mut out, i, 3u64)
+            emit(mut out, ": #")
+            let c = ct.colors[i]
+            push_hex_byte(mut out, c.r, true)
+            push_hex_byte(mut out, c.g, true)
+            push_hex_byte(mut out, c.b, true)
+            i = i + 1u64
+            col = col + 1u64
+        }
+        out.push_byte(0x0Au8)
+    }
+}
+
+priv fn emit_ext_hex_dump(mut out: str, data: [u8]) {
+    let n = data.len()
+    let off: u64 = 0u64
+    while off < n {
+        emit(mut out, "    ")
+        // 8-digit lowercase hex offset
+        for shift in 0..4u64 {
+            let b = ((off >> ((3u64 - shift) * 8u64)) & 0xFFu64).to_u8()
+            push_hex_byte(mut out, b, false)
+        }
+        emit(mut out, ": ")
+        let chunk = if n - off < 16u64 { n - off } else { 16u64 }
+        for j in 0..16u64 {
+            if j < chunk {
+                push_hex_byte(mut out, data[off + j], false)
+            } else {
+                emit(mut out, "  ")
+            }
+            if j % 2u64 == 1u64 {
+                out.push_byte(0x20u8)
+            }
+        }
+        out.push_byte(0x20u8)
+        for j in 0..chunk {
+            let b = data[off + j]
+            if b >= 0x20u8 && b < 0x7Fu8 {
+                out.push_byte(b)
+            } else {
+                out.push_byte(0x2Eu8)
+            }
+        }
+        out.push_byte(0x0Au8)
+        off = off + 16u64
+    }
+}
+
+priv fn emit_ext_detail(mut out: str, ext_idx: u64, ext: bgifsicle.gif.ExtensionBlock, frame_label: Option<u64>) {
+    emit_kv(mut out, "  extension ", ext_idx, ": ")
+    if ext.label == 0xFFu8 && !ext.sub_blocks.is_empty() {
+        emit(mut out, "app '")
+        for b in ext.sub_blocks[0] {
+            if b >= 0x20u8 && b < 0x7Fu8 {
+                out.push_byte(b)
+            } else {
+                out.push_byte(0x2Eu8)
+            }
+        }
+        emit(mut out, "'")
+    } else {
+        emit(mut out, "0x")
+        push_hex_byte(mut out, ext.label, true)
+    }
+    match frame_label {
+        .Some(fi) => emit_kv(mut out, " before #", fi, " packetized\n"),
+        .None => emit(mut out, " after last image packetized\n"),
+    }
+    let payload: Vec<u8> = []
+    let start_blk: u64 = if ext.label == 0xFFu8 && !ext.sub_blocks.is_empty() { 1u64 } else { 0u64 }
+    for bi in start_blk..ext.sub_blocks.len() {
+        let blk = ext.sub_blocks[bi].view_of()
+        payload.push(blk.len().to_u8())
+        for b in blk {
+            payload.push(b)
+        }
+    }
+    emit_ext_hex_dump(mut out, payload.view_of())
+}
+
+/// Formats GIF metadata in the style of `gifsicle 1.96 --info`, honoring selected frame indices and extra info flags.
+pub fn format_info_ex(path: str, gif: bgifsicle.gif.GifFile, selected: [u64], flags: InfoFlags) -> str {
     let out = "* "
     emit(mut out, path)
     let count = gif.frames.len()
@@ -72,8 +193,11 @@ pub fn format_info(path: str, gif: bgifsicle.gif.GifFile, selected: [u64]) -> st
     emit_kv(mut out, "", gif.screen.height.to_u64(), "\n")
 
     if gif.screen.global_color_table is .Some(gct) {
-        emit_kv(mut out, "  global color table [", gct.len(), "]\n  background ")
-        emit_kv(mut out, "", gif.screen.bg_color_index.to_u64(), "\n")
+        emit_kv(mut out, "  global color table [", gct.len(), "]\n")
+        if flags.color_info {
+            emit_color_table_entries(mut out, gct, "  ")
+        }
+        emit_kv(mut out, "  background ", gif.screen.bg_color_index.to_u64(), "\n")
     }
 
     for ext in gif.trailing_extensions {
@@ -91,19 +215,25 @@ pub fn format_info(path: str, gif: bgifsicle.gif.GifFile, selected: [u64]) -> st
     }
 
     let ext_count: u64 = 0
-    for f in gif.frames {
-        for ext in f.leading_extensions {
+    for fi in 0..gif.frames.len() {
+        for ext in gif.frames[fi].leading_extensions {
             if !ext.is_comment() && !ext.is_name() {
+                if flags.extension_info {
+                    emit_ext_detail(mut out, ext_count, ext, .Some(fi))
+                }
                 ext_count = ext_count + 1
             }
         }
     }
     for ext in gif.trailing_extensions {
         if !ext.is_comment() && !ext.is_name() {
+            if flags.extension_info {
+                emit_ext_detail(mut out, ext_count, ext, .None)
+            }
             ext_count = ext_count + 1
         }
     }
-    if ext_count > 0 {
+    if ext_count > 0 && !flags.extension_info {
         emit_kv(mut out, "  extensions ", ext_count, "\n")
     }
 
@@ -130,6 +260,10 @@ pub fn format_info(path: str, gif: bgifsicle.gif.GifFile, selected: [u64]) -> st
         }
         out.push_byte(0x0Au8)
 
+        if flags.size_info {
+            emit_kv(mut out, "    compressed size ", f.image_data.raw_sub_blocks.len() + 1u64, "\n")
+        }
+
         for ext in f.leading_extensions {
             if ext.is_comment() {
                 emit(mut out, "    comment ")
@@ -140,6 +274,9 @@ pub fn format_info(path: str, gif: bgifsicle.gif.GifFile, selected: [u64]) -> st
 
         if f.local_color_table is .Some(lct) {
             emit_kv(mut out, "    local color table [", lct.len(), "]\n")
+            if flags.color_info {
+                emit_color_table_entries(mut out, lct, "    ")
+            }
         }
 
         if f.gce is .Some(gce) {

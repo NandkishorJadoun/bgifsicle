@@ -12,7 +12,7 @@ A from-scratch rewrite of [gifsicle](https://www.lcdf.org/gifsicle/) in [Blood](
 
 - **GIF87a / GIF89a codec** in pure Blood: block parser and writer, global and local color tables, interlacing helper (`deinterlace`), Graphic Control Extension (delay, disposal, transparency), loop count (reads `NETSCAPE2.0`/`ANIMEXTS1.0`, writes `NETSCAPE2.0`), Comment Extensions (`0x21 0xFE`), `gifsicle` frame name extensions (`0x21 0xCE`), and verbatim preservation of unknown extension blocks.
 - **LZW codec**: pure-Blood LSB-first LZW decoder and encoder (unit-tested for `KwKwK` and dictionary resets at 4096 entries via `lzw_encode`/`lzw_decode`; production code uses `lzw_decode_raw_into` and `lzw_encode_sub_blocks_reuse`). Write operations pass through raw LZW sub-blocks untouched when pixels are unchanged so metadata edits and frame-change actions stay lossless and fast.
-- **Inspection**: `-I` / `--info` matching `gifsicle 1.96` output format (honors frame selection including `#name`, displays `#name` inline, matches `\a\b\v\f\n\r\t\\` and octal comment escaping, `end comment`, `extensions N` excluding `0xCE` name extensions, and `-I -I` to print info to stderr while still writing output).
+- **Inspection**: `-I` / `--info` matching `gifsicle 1.96` output format (honors frame selection including `#name`, displays `#name` inline, matches `\a\b\v\f\n\r\t\\` and octal comment escaping, `end comment`, `extensions N` excluding `0xCE` name extensions, and `-I -I` to print info to stderr while still writing output), plus `--color-info`/`--cinfo`, `--extension-info`/`--xinfo`, `--size-info`/`--sinfo`, and `-V`/`--verbose` (`--no-verbose`).
 - **Metadata & frame editing**:
   - `-d` / `--delay <cs>` — set frame delay in centiseconds
   - `-D` / `--disposal <method>` — set disposal (`none`, `asis`, `background`/`bg`, `previous`/`prev`, or `0..7`)
@@ -24,6 +24,8 @@ A from-scratch rewrite of [gifsicle](https://www.lcdf.org/gifsicle/) in [Blood](
   - `-c` / `--comment <text>` and `--no-comments` — add comments or clear existing comments
   - `-n` / `--name <text>` and `--no-names` — name the next input's first frame or next `#spec` frame (`0xCE`), or strip existing frame names
   - `--no-extensions` — strip non-comment, non-name extension blocks (preserving GCE, loop, comments, and names)
+  - `--app-extension <NAME> <DATA>` and `--extension <NUM> <DATA>` — add application or custom extension blocks before the next frame
+  - `-i` / `--interlace` and `--no-interlace` — toggle interlacing for subsequent frames
   - `-d`, `-D`, `-p`, `-t`, `--no-transparent`, `-c`, `-n`, `--no-comments`, `--no-extensions`, and `--no-names` apply positionally to subsequent inputs and `#spec` frames (sticky for `-d`/`-D`/`-p`/`-t`/`--no-*`, one-shot for `-c`/`-n`)
   - Frame selection: `#N`, `#-N`, `#A-B`, `#A-`, `#-B`, and `#name` (multiple specs per input file and inline `file.gif#spec`)
   - Frame-change actions: `--delete FRAMES`, `--append GIFS`, `--insert-before FRAME GIFS` (uses the first matched target frame), `--replace FRAMES GIFS` (preserves first replaced frame's name unless overridden with `-n`), and `--done`
@@ -31,9 +33,10 @@ A from-scratch rewrite of [gifsicle](https://www.lcdf.org/gifsicle/) in [Blood](
 - **Geometry transforms** (`crop -> crop-transparency -> flip -> rotate -> resize/scale`, premultiplied-alpha area-average downscale / bilinear upscale):
   - `--crop <X,Y+WxH|X,Y-X2,Y2>` (exclusive end coordinates) and `--crop-transparency` (union opaque bbox across all frames)
   - `--flip-horizontal`, `--flip-vertical`, `--rotate-90`, `--rotate-180`, `--rotate-270`, and `--no-rotate`
-  - `--resize <WxH>` (`_` keeps proportional axis), `--resize-width <W>`, `--resize-height <H>`, `--resize-fit <WxH>`, `--resize-touch <WxH>`, and `--scale <X[xY]>`
+  - `--resize <WxH>` (`_` keeps proportional axis), `--resize-width <W>`, `--resize-height <H>`, `--resize-fit <WxH>`, `--resize-touch <WxH>`, `--resize-geometry <GEOM>` (`>`, `<`, `!`, `%`), `--resize-method <sample|mix|box|catrom|mitchell|lanczos2|lanczos3>`, `--resize-colors <N>`, and `--scale <X[xY]>`
 - **Color reduction & lossy encoding**:
-  - `-k` / `--colors <N>` (`2..=256`), `--color-method <median-cut|diversity|blend-diversity>`, `-f` / `--dither`, and `--no-dither` (integer Floyd-Steinberg error diffusion)
+  - `-k` / `--colors <N>` (`2..=256`), `--color-method <median-cut|diversity|blend-diversity>`, `-f` / `--dither`, `--no-dither` (integer Floyd-Steinberg error diffusion), `--gamma <G>` (default `2.2`)
+  - `--use-colormap <web|gray|bw|file.gif>`, `--use-exact-colormap <CMAP>`, `--gray`, and `--change-color <C1> <C2>`
   - `--lossy[=<N>]` (default `20`; `0` disables) — LZW-friendly horizontal run matching with damped error diffusion, keeping original sub-blocks when lossy output is not smaller
 - **Optimization & unoptimization**:
   - `-U` / `--unoptimize` — expand frames to full logical screen `(0, 0, W, H)`, deinterlaced, with explicit pixels and self-contained disposal (`none` when opaque, `background` when transparent); falls back to returning the input unchanged if a composited frame exceeds 256 colors (255 with transparency)
@@ -45,14 +48,15 @@ A from-scratch rewrite of [gifsicle](https://www.lcdf.org/gifsicle/) in [Blood](
   - `-m` / `--merge` — combine inputs and write output (default)
   - `-b` / `--batch` — modify input files in place atomically (rejects `-o` and `-`; validates all inputs before writing)
   - `-e` / `--explode` — write one file per frame (`input.000`, `input.001`, …) preserving logical screen and loop count (rejects `-o` and `-`)
+  - `-E` / `--explode-by-name` — same as `-e`, naming files `input.<name>` when named (falling back to `input.000`)
 - **Output & CLI**: `-o` / `--output <file>`, stdin/stdout (`-`), combined short flags (e.g. `-Ih`, `-Id10`, `-p10,20`, `-B#f0a`), `-h` / `--help`, `--version`, and `bgifsicle:` errors to stderr with exit code `1`.
 - **Differential test harness**: `tests/diff_test.sh` compares `bgifsicle` against `/usr/bin/gifsicle` on the committed `.gif` fixtures in `tests/fixtures/` (exact `--info` parity, structural + pixel/timing roundtrips, positional `-n`/`-d`/`-c`, crop/flip/rotate/resize/scale, `--colors --dither`, `--lossy`, and exact rendered pixels + timing for `-U` and `-O1`..`-O3`).
 
 ## Not yet implemented (vs `gifsicle 1.96`)
 
-- Extra palette/colormap tools (`--gamma`, `--use-colormap`, `--use-exact-colormap`, `--gray`, `--transform-colormap`, `--change-color`)
-- Extra geometry flags (`--resize-geometry`, `--resize-method`, `--resize-colors`)
-- Extra modes/inspection/flags (`-E`/`--explode-by-name`, `--color-info`/`--extension-info`/`--size-info`, `-V`/`--verbose`, `-w`/`--no-warnings`, `--no-ignore-errors`, `--nextfile`/`--multifile`, `-j`/`--threads`, `-i`/`--interlace`, `--app-extension`/`--extension`, `--careful`, `--same-*`)
+- Compatibility & stream flags (`-w`/`--no-warnings`, `--no-ignore-errors`, `--careful`, `--nextfile`/`--multifile`)
+- Negation/reset flags (`--no-delay`, `--no-disposal`, `--no-position`, `--no-logical-screen`, `--no-colors`, `--no-lossy`, `--no-resize`, `--no-flip-*`, `--no-crop`, `--same-*`)
+- Niche flags (`-j`/`--threads`, `--transform-colormap`)
 
 ## Usage
 
@@ -182,12 +186,12 @@ Paired (interleaved) benchmarks (`BLOOD_CPU=native blood build --release --opt 3
 | Binary | Size |
 | --- | ---: |
 | `/usr/bin/gifsicle` 1.96 | 215,648 B |
-| `bgifsicle` (`blood build --release --opt z`) | 366,920 B (1.70×) |
+| `bgifsicle` (`blood build --release --opt z`) | 399,688 B (1.85×) |
 | `bgifsicle` (`blood build --release --opt s`) | 391,496 B (1.82×) |
 | `bgifsicle` (`BLOOD_CPU=native blood build --release --opt 3`) | 514,376 B (2.39×) |
 | `bgifsicle` (`blood build --release` / `--opt 3`) | 592,200 B (2.75×) |
 
-Measured on the current tree (Linux x86_64). Under `--opt z`, the `.blood_blame` section accounts for 56,616 B (~56.6 KB). CI reports the `--opt z` release binary size without enforcing a hard cap while features are being added.
+Measured on Linux x86_64 (`--opt z` measured on current HEAD; `.blood_blame` accounts for 59,306 B / ~59.3 KB; the other 3 rows are from just before the high-value batch). CI reports the `--opt z` release binary size without enforcing a hard cap while features are being added.
 
 ## Repository layout
 

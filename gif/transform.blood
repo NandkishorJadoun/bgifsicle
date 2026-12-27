@@ -9,6 +9,18 @@ pub struct CropRect {
     pub h: u64
 }
 
+/// Resampling kernel for `--resize-method`.
+@derive(Copy, Eq)
+pub enum ResizeMethod {
+    Sample,
+    Mix,
+    Box,
+    Catrom,
+    Mitchell,
+    Lanczos2,
+    Lanczos3,
+}
+
 /// Resize / scale directive.
 @derive(Copy)
 pub enum ResizeSpec {
@@ -16,6 +28,8 @@ pub enum ResizeSpec {
     Exact { width: u64, height: u64 },
     Fit { width: u64, height: u64 },
     Touch { width: u64, height: u64 },
+    /// flag: 0=proportional fit, 1='>' shrink-only, 2='<' grow-only, 3='!' force, 4='%' percent
+    Geometry { width: u64, height: u64, flag: u8 },
     Scale { sx: f64, sy: f64 },
 }
 
@@ -28,6 +42,8 @@ pub struct TransformSpec {
     pub flip_v: bool
     pub rotate_deg: u16
     pub resize: ResizeSpec
+    pub resize_method: ResizeMethod
+    pub resize_colors: Option<u64>
 }
 
 pub fn TransformSpec.default() -> TransformSpec {
@@ -38,6 +54,8 @@ pub fn TransformSpec.default() -> TransformSpec {
         flip_v: false,
         rotate_deg: 0u16,
         resize: .None,
+        resize_method: .Mix,
+        resize_colors: .None,
     }
 }
 
@@ -97,6 +115,29 @@ priv fn resolve_resize_dims(sw: u64, sh: u64, spec: ResizeSpec) -> (u64, u64) fa
             let sy = height.to_f64() / sh.to_f64()
             let s = if sx < sy { sx } else { sy }
             (round_pos_u64(sw.to_f64() * s), round_pos_u64(sh.to_f64() * s))
+        },
+        .Geometry { width, height, flag } => {
+            if flag == 4u8 {
+                let px = if width == 0u64 { 100u64 } else { width }
+                let py = if height == 0u64 { px } else { height }
+                (round_pos_u64(sw.to_f64() * px.to_f64() / 100.0), round_pos_u64(sh.to_f64() * py.to_f64() / 100.0))
+            } else if flag == 3u8 {
+                if width == 0u64 || height == 0u64 { fail .InvalidResize }
+                (width, height)
+            } else if width == 0u64 && height == 0u64 {
+                fail .InvalidResize
+            } else {
+                let sx = if width == 0u64 { 1_000_000.0 } else { width.to_f64() / sw.to_f64() }
+                let sy = if height == 0u64 { 1_000_000.0 } else { height.to_f64() / sh.to_f64() }
+                let s = if sx < sy { sx } else { sy }
+                if flag == 1u8 && s >= 1.0 {
+                    (sw, sh)
+                } else if flag == 2u8 && s <= 1.0 {
+                    (sw, sh)
+                } else {
+                    (round_pos_u64(sw.to_f64() * s), round_pos_u64(sh.to_f64() * s))
+                }
+            }
         },
         .Scale { sx, sy } => {
             if sx <= 0.0 || sy <= 0.0 || sx != sx || sy != sy {
@@ -211,8 +252,149 @@ priv fn clamp_u8_f64(v: f64) -> u8 {
     if r < 0i64 { 0u8 } else if r > 255i64 { 255u8 } else { r.to_u8() }
 }
 
-/// Premultiplied-alpha resampling: box/area averaging when downscaling, bilinear when upscaling.
-priv fn resample_rgba(src: [u32], sw: u64, sh: u64, dw: u64, dh: u64) -> Vec<u32> {
+priv fn sin_f64(x: f64) -> f64 {
+    let pi = 3.141592653589793
+    let two_pi = 6.283185307179586
+    let v = x
+    while v > pi { v = v - two_pi }
+    while v < -pi { v = v + two_pi }
+    let v2 = v * v
+    let term = v
+    let sum = v
+    for i in 1..8u64 {
+        term = -term * v2 / ((2u64 * i).to_f64() * (2u64 * i + 1u64).to_f64())
+        sum = sum + term
+    }
+    sum
+}
+
+priv fn abs_f64(x: f64) -> f64 {
+    if x < 0.0 { -x } else { x }
+}
+
+priv fn kernel_weight(x_in: f64, method: ResizeMethod) -> f64 {
+    let x = abs_f64(x_in)
+    match method {
+        .Catrom => {
+            if x < 1.0 { 1.5 * x * x * x - 2.5 * x * x + 1.0 }
+            else if x < 2.0 { -0.5 * x * x * x + 2.5 * x * x - 4.0 * x + 2.0 }
+            else { 0.0 }
+        },
+        .Mitchell => {
+            let b = 1.0 / 3.0
+            let c = 1.0 / 3.0
+            if x < 1.0 {
+                ((12.0 - 9.0 * b - 6.0 * c) * x * x * x + (-18.0 + 12.0 * b + 6.0 * c) * x * x + (6.0 - 2.0 * b)) / 6.0
+            } else if x < 2.0 {
+                ((-b - 6.0 * c) * x * x * x + (6.0 * b + 30.0 * c) * x * x + (-12.0 * b - 48.0 * c) * x + (8.0 * b + 24.0 * c)) / 6.0
+            } else {
+                0.0
+            }
+        },
+        .Lanczos2 => {
+            if x == 0.0 { 1.0 }
+            else if x >= 2.0 { 0.0 }
+            else {
+                let pi = 3.141592653589793
+                let px = pi * x
+                (sin_f64(px) / px) * (sin_f64(px / 2.0) / (px / 2.0))
+            }
+        },
+        .Lanczos3 => {
+            if x == 0.0 { 1.0 }
+            else if x >= 3.0 { 0.0 }
+            else {
+                let pi = 3.141592653589793
+                let px = pi * x
+                (sin_f64(px) / px) * (sin_f64(px / 3.0) / (px / 3.0))
+            }
+        },
+        _ => 0.0,
+    }
+}
+
+priv fn resample_rgba_method(src: [u32], sw: u64, sh: u64, dw: u64, dh: u64, method: ResizeMethod) -> Vec<u32> {
+    if sw == dw && sh == dh {
+        return clone_u32_vec(src)
+    }
+    if method == .Sample {
+        let out: Vec<u32> = Vec.with_capacity<u32>(dw * dh)
+        for dy in 0..dh {
+            let sy = (dy * sh) / dh
+            let srow = sy * sw
+            for dx in 0..dw {
+                let sx = (dx * sw) / dw
+                out.push(src[srow + sx])
+            }
+        }
+        return out
+    }
+    if method == .Box || method == .Mix {
+        return resample_rgba(src, sw, sh, dw, dh, method == .Box)
+    }
+    // Separable-style windowed kernel resampling (Catrom, Mitchell, Lanczos2, Lanczos3)
+    let radius: f64 = if method == .Lanczos3 { 3.0 } else { 2.0 }
+    let sw_f = sw.to_f64()
+    let sh_f = sh.to_f64()
+    let dw_f = dw.to_f64()
+    let dh_f = dh.to_f64()
+    let scale_x = if dw < sw { sw_f / dw_f } else { 1.0 }
+    let scale_y = if dh < sh { sh_f / dh_f } else { 1.0 }
+    let rad_x = radius * scale_x
+    let rad_y = radius * scale_y
+    let out: Vec<u32> = Vec.with_capacity<u32>(dw * dh)
+
+    for dy in 0..dh {
+        let cy = (dy.to_f64() + 0.5) * sh_f / dh_f - 0.5
+        let y0_i = (cy - rad_y).to_i64()
+        let y1_i = (cy + rad_y + 1.0).to_i64()
+        let y0 = if y0_i < 0i64 { 0u64 } else { y0_i.to_u64() }
+        let y1 = if y1_i >= sh.to_i64() { sh } else { (y1_i + 1i64).to_u64() }
+        for dx in 0..dw {
+            let cx = (dx.to_f64() + 0.5) * sw_f / dw_f - 0.5
+            let x0_i = (cx - rad_x).to_i64()
+            let x1_i = (cx + rad_x + 1.0).to_i64()
+            let x0 = if x0_i < 0i64 { 0u64 } else { x0_i.to_u64() }
+            let x1 = if x1_i >= sw.to_i64() { sw } else { (x1_i + 1i64).to_u64() }
+
+            let sum_r = 0.0
+            let sum_g = 0.0
+            let sum_b = 0.0
+            let sum_a = 0.0
+            let sum_w = 0.0
+            for sy in y0..y1 {
+                let wy = kernel_weight((sy.to_f64() - cy) / scale_y, method)
+                if wy == 0.0 { continue }
+                let srow = sy * sw
+                for sx in x0..x1 {
+                    let wx = kernel_weight((sx.to_f64() - cx) / scale_x, method)
+                    let wt = wx * wy
+                    sum_w = sum_w + wt
+                    let px = src[srow + sx]
+                    if px != TRANSPARENT_PX {
+                        sum_a = sum_a + wt
+                        sum_r = sum_r + ((px >> 16) & 0xFFu32).to_f64() * wt
+                        sum_g = sum_g + ((px >> 8) & 0xFFu32).to_f64() * wt
+                        sum_b = sum_b + (px & 0xFFu32).to_f64() * wt
+                    }
+                }
+            }
+            if sum_w <= 0.0 || sum_a < sum_w * 0.5 {
+                out.push(TRANSPARENT_PX)
+            } else {
+                out.push(pack_rgb(Rgb {
+                    r: clamp_u8_f64(sum_r / sum_a),
+                    g: clamp_u8_f64(sum_g / sum_a),
+                    b: clamp_u8_f64(sum_b / sum_a),
+                }))
+            }
+        }
+    }
+    out
+}
+
+/// Premultiplied-alpha resampling: box/area averaging when downscaling (or always when `force_box`), bilinear when upscaling.
+priv fn resample_rgba(src: [u32], sw: u64, sh: u64, dw: u64, dh: u64, force_box: bool) -> Vec<u32> {
     if sw == dw && sh == dh {
         return clone_u32_vec(src)
     }
@@ -222,7 +404,7 @@ priv fn resample_rgba(src: [u32], sw: u64, sh: u64, dw: u64, dh: u64) -> Vec<u32
     let dw_f = dw.to_f64()
     let dh_f = dh.to_f64()
 
-    if dw < sw || dh < sh {
+    if force_box || dw < sw || dh < sh {
         // Area-weighted box average
         for dy in 0..dh {
             let sy0_f = dy.to_f64() * sh_f / dh_f
@@ -415,7 +597,7 @@ pub fn apply_transforms(
     }
     if dst_w != cur_w || dst_h != cur_h {
         for rf in mut rendered {
-            rf.pixels = resample_rgba(rf.pixels.view_of(), cur_w, cur_h, dst_w, dst_h)
+            rf.pixels = resample_rgba_method(rf.pixels.view_of(), cur_w, cur_h, dst_w, dst_h, spec.resize_method)
         }
         cur_w = dst_w
         cur_h = dst_h
@@ -428,8 +610,12 @@ pub fn apply_transforms(
 
     for rf in rendered {
         let ht = has_transparent_pixel(rf.pixels.view_of())
-        let limit: u64 = if ht { 255u64 } else { 256u64 }
-        let (ct, idx, ti): (ColorTable, Vec<u8>, Option<u8>) = if has_at_most_opaque_colors(rf.pixels.view_of(), limit) {
+        let max_lim: u64 = if ht { 255u64 } else { 256u64 }
+        let limit: u64 = match spec.resize_colors {
+            .Some(rc) if rc < max_lim && rc >= 1u64 => rc,
+            _ => max_lim,
+        }
+        let (ct, idx, ti): (ColorTable, Vec<u8>, Option<u8>) = if spec.resize_colors.is_none() && has_at_most_opaque_colors(rf.pixels.view_of(), limit) {
             build_palette_and_indices(rf.pixels.view_of(), rf.preferred_ct, rf.preferred_trans)
         } else {
             let qct = quantize_colors(rf.pixels.view_of(), limit, color_method)
