@@ -36,7 +36,7 @@ A from-scratch rewrite of [gifsicle](https://www.lcdf.org/gifsicle/) in [Blood](
   - `--resize <WxH>` (`_` keeps proportional axis), `--resize-width <W>`, `--resize-height <H>`, `--resize-fit <WxH>`, `--resize-touch <WxH>`, `--resize-geometry <GEOM>` (`>`, `<`, `!`, `%`), `--resize-method <sample|mix|box|catrom|mitchell|lanczos2|lanczos3>`, `--resize-colors <N>`, and `--scale <X[xY]>`
 - **Color reduction & lossy encoding**:
   - `-k` / `--colors <N>` (`2..=256`), `--color-method <median-cut|diversity|blend-diversity>`, `-f` / `--dither`, `--no-dither` (integer Floyd-Steinberg error diffusion), `--gamma <G>` (default `2.2`)
-  - `--use-colormap <web|gray|bw|file.gif>`, `--use-exact-colormap <CMAP>`, `--gray`, and `--change-color <C1> <C2>`
+  - `--use-colormap <web|gray|bw|file.gif>`, `--use-exact-colormap <CMAP>`, `--gray`, `--change-color <C1> <C2>`, and `--transform-colormap <CMD>` (pipes each colormap as `R G B` lines through `/bin/sh -c`)
   - `--lossy[=<N>]` (default `20`; `0` disables) — LZW-friendly horizontal run matching with damped error diffusion, keeping original sub-blocks when lossy output is not smaller
 - **Optimization & unoptimization**:
   - `-U` / `--unoptimize` — expand frames to full logical screen `(0, 0, W, H)`, deinterlaced, with explicit pixels and self-contained disposal (`none` when opaque, `background` when transparent); falls back to returning the input unchanged if a composited frame exceeds 256 colors (255 with transparency)
@@ -49,14 +49,15 @@ A from-scratch rewrite of [gifsicle](https://www.lcdf.org/gifsicle/) in [Blood](
   - `-b` / `--batch` — modify input files in place atomically (rejects `-o` and `-`; validates all inputs before writing)
   - `-e` / `--explode` — write one file per frame (`input.000`, `input.001`, …) preserving logical screen and loop count (rejects `-o` and `-`)
   - `-E` / `--explode-by-name` — same as `-e`, naming files `input.<name>` when named (falling back to `input.000`)
-- **Output & CLI**: `-o` / `--output <file>`, stdin/stdout (`-`), combined short flags (e.g. `-Ih`, `-Id10`, `-p10,20`, `-B#f0a`), `-h` / `--help`, `--version`, and `bgifsicle:` errors to stderr with exit code `1`.
-- **Differential test harness**: `tests/diff_test.sh` compares `bgifsicle` against `/usr/bin/gifsicle` on the committed `.gif` fixtures in `tests/fixtures/` (exact `--info` parity, structural + pixel/timing roundtrips, positional `-n`/`-d`/`-c`, crop/flip/rotate/resize/scale, `--colors --dither`, `--lossy`, and exact rendered pixels + timing for `-U` and `-O1`..`-O3`).
+- **Output & CLI**: `-o` / `--output <file>`, stdin/stdout (`-`), combined short flags (e.g. `-Ih`, `-Id10`, `-p10,20`, `-B#f0a`), `-h` / `--help`, `--version`, `--careful` (explicit GCE on every frame in multi-frame animations), `--nextfile`/`--multifile` (concatenated GIF streams), `-w`/`--no-warnings`, `--no-ignore-errors`, `-j`/`--threads[=N]` (compatibility option; single-threaded), `--no-*`/`--same-*` reset flags, and `bgifsicle:` errors to stderr with exit code `1`.
+- **Differential test harness**: `tests/diff_test.sh` compares `bgifsicle` against `/usr/bin/gifsicle` on the committed `.gif` fixtures in `tests/fixtures/` (exact `--info` parity, structural + pixel/timing roundtrips, positional `-n`/`-d`/`-c`, crop/flip/rotate/resize/scale, `--colors --dither`, `--lossy`, `--cinfo`/`--xinfo`/`--sinfo`, `-i`, `--change-color`, `--use-exact-colormap`, `--transform-colormap`, `--multifile --careful`, `-E`, `--app-extension`/`--extension`, and exact rendered pixels + timing for `-U` and `-O1`..`-O3`).
 
-## Not yet implemented (vs `gifsicle 1.96`)
+## Known limitations vs `gifsicle 1.96`
 
-- Compatibility & stream flags (`-w`/`--no-warnings`, `--no-ignore-errors`, `--careful`, `--nextfile`/`--multifile`)
-- Negation/reset flags (`--no-delay`, `--no-disposal`, `--no-position`, `--no-logical-screen`, `--no-colors`, `--no-lossy`, `--no-resize`, `--no-flip-*`, `--no-crop`, `--same-*`)
-- Niche flags (`-j`/`--threads`, `--transform-colormap`)
+- `--conserve-memory` and `-j`/`--threads` are accepted for CLI compatibility (no-op / single-threaded).
+- `--insert-before` targets the first matching frame.
+- `--crop`, `--flip-*`, and `--rotate-*` apply globally to the whole GIF rather than per-frame.
+- `--lossy` uses horizontal run matching with damped error diffusion rather than full LZW-dictionary phrase matching.
 
 ## Usage
 
@@ -186,12 +187,12 @@ Paired (interleaved) benchmarks (`BLOOD_CPU=native blood build --release --opt 3
 | Binary | Size |
 | --- | ---: |
 | `/usr/bin/gifsicle` 1.96 | 215,648 B |
-| `bgifsicle` (`blood build --release --opt z`) | 399,688 B (1.85×) |
+| `bgifsicle` (`blood build --release --opt z`) | 645,448 B (2.99×) |
 | `bgifsicle` (`blood build --release --opt s`) | 391,496 B (1.82×) |
 | `bgifsicle` (`BLOOD_CPU=native blood build --release --opt 3`) | 514,376 B (2.39×) |
 | `bgifsicle` (`blood build --release` / `--opt 3`) | 592,200 B (2.75×) |
 
-Measured on Linux x86_64 (`--opt z` measured on current HEAD; `.blood_blame` accounts for 59,306 B / ~59.3 KB; the other 3 rows are from just before the high-value batch). CI reports the `--opt z` release binary size without enforcing a hard cap while features are being added.
+Measured on Linux x86_64 (`--opt z` measured on current HEAD after adding `--transform-colormap` / `std.sys.Process`; `.blood_blame` accounts for 118,932 B / ~118.9 KB; the other 3 rows are from earlier before the high-value batch). CI reports the `--opt z` release binary size without enforcing a hard cap while features are being added.
 
 ## Repository layout
 

@@ -1254,6 +1254,13 @@ Options:
       --use-colormap CMAP       Use colormap (web, gray, bw, or GIF file)
       --use-exact-colormap CMAP Same, preserving colormap entries verbatim
       --gray                    Shorthand for --use-colormap gray
+      --transform-colormap CMD  Transform each colormap via shell command CMD
+      --careful                 Emit explicit GCE on every frame in animations
+      --nextfile, --multifile   Read concatenated GIF streams from inputs
+  -w, --no-warnings             Accepted for compatibility (suppresses warnings)
+      --no-ignore-errors        Strict error handling (default)
+  -j, --threads[=N]             Accepted for compatibility (single-threaded)
+      --no-* / --same-*         Reset frame, image, and whole-GIF options
       --lossy[=N]               Lossy LZW-friendly re-encoding (default 20; 0 disables)
   -U, --unoptimize              Unoptimize frames to full canvas
   -O[LEVEL], --optimize[=LEVEL] Optimize GIF (0, 1, 2, 3; default 1)

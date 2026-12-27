@@ -79,11 +79,6 @@ priv fn needs_gif89a(gif: GifFile) -> bool {
     false
 }
 
-/// Serializes a GifFile back to GIF87a/GIF89a bytes using raw LZW passthrough.
-pub fn encode_gif(gif: GifFile) -> Vec<u8> {
-    encode_gif_ex(gif, false)
-}
-
 /// Serializes a GifFile back to GIF87a/GIF89a bytes.
 /// When `careful` is true, emits an explicit Graphic Control Extension on every
 /// frame in multi-frame animations to avoid bugs in older GIF decoders.

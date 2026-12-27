@@ -523,6 +523,40 @@ else
     fail=$((fail + 1))
 fi
 
+if [[ -f "$FIXTURES_DIR/basic_meta.gif" ]]; then
+    "$BGIFSICLE" --transform-colormap "awk '{print 255-\$1, 255-\$2, 255-\$3}'" "$FIXTURES_DIR/basic_meta.gif" -o "$tmp/b.tcm.gif"
+    if "$GIFSICLE" --cinfo "$tmp/b.tcm.gif" | grep -q '#FFFFFF'; then
+        echo "PASS  [basic_meta.gif --transform-colormap] inverted palette entries"
+        pass=$((pass + 1))
+    else
+        echo "FAIL  [basic_meta.gif --transform-colormap] expected #FFFFFF in inverted GCT"
+        "$GIFSICLE" --cinfo "$tmp/b.tcm.gif"
+        fail=$((fail + 1))
+    fi
+fi
+
+if [[ -f "$FIXTURES_DIR/interlaced.gif" ]]; then
+    cat "$FIXTURES_DIR/interlaced.gif" "$FIXTURES_DIR/interlaced.gif" > "$tmp/multi.gif"
+    "$BGIFSICLE" --multifile --careful "$tmp/multi.gif" -o "$tmp/b.multi.gif"
+    if "$GIFSICLE" --info "$tmp/b.multi.gif" | grep -q '2 images'; then
+        echo "PASS  [--multifile --careful] merged concatenated GIF streams"
+        pass=$((pass + 1))
+    else
+        echo "FAIL  [--multifile --careful] expected 2 images"
+        "$GIFSICLE" --info "$tmp/b.multi.gif"
+        fail=$((fail + 1))
+    fi
+
+    "$BGIFSICLE" -w --no-ignore-errors -j2 --same-delay --no-crop "$FIXTURES_DIR/interlaced.gif" -o "$tmp/b.compat.gif"
+    if "$GIFSICLE" --info "$tmp/b.compat.gif" | grep -q '1 image'; then
+        echo "PASS  [-w --no-ignore-errors -j2 --same-*/--no-*] flags accepted cleanly"
+        pass=$((pass + 1))
+    else
+        echo "FAIL  [-w --no-ignore-errors -j2 --same-*/--no-*] unexpected output"
+        fail=$((fail + 1))
+    fi
+fi
+
 if [[ ${#gifs[@]} -ge 2 ]]; then
     check_roundtrip "merge first two" "${gifs[0]}" "${gifs[1]}"
 fi

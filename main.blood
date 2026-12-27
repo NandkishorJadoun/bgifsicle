@@ -52,7 +52,10 @@ priv fn load_gif_streams(path: str, info_only: bool, multifile: bool) -> Option<
 
 priv fn load_gif(path: str, info_only: bool) -> Option<gif.GifFile> needs { std.sys.Fs, std.sys.Stdio } {
     let .Some(gs) = load_gif_streams(path, info_only, false) else { return .None }
-    if gs.is_empty() { .None } else { .Some(gs[0]) }
+    for g in move gs {
+        return .Some(g)
+    }
+    .None
 }
 
 priv fn write_output(path: Option<str>, data: Vec<u8>) -> () needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
@@ -116,10 +119,10 @@ priv fn format_explode_name_path(base: str, frame: gif.Frame, index: u64) -> str
     format_explode_path(base, index)
 }
 
-priv fn parse_u8_ws(s: str, mut pos: u64) -> Option<u8> {
-    let n = s.len()
+priv fn parse_u8_ws(data: [u8], mut pos: u64) -> Option<u8> {
+    let n = data.len()
     while pos < n {
-        let b = s.byte(pos)
+        let b = data[pos]
         if b != 0x20u8 && b != 0x09u8 && b != 0x0Du8 && b != 0x0Au8 {
             break
         }
@@ -128,7 +131,7 @@ priv fn parse_u8_ws(s: str, mut pos: u64) -> Option<u8> {
     let start = pos
     let acc: u64 = 0u64
     while pos < n {
-        let b = s.byte(pos)
+        let b = data[pos]
         if b < 0x30u8 || b > 0x39u8 {
             break
         }
@@ -177,7 +180,10 @@ priv fn transform_one_table(ct: gif.ColorTable, cmd: str) -> gif.ColorTable need
     sh_cmd.push(out_tmp)
     sh_cmd.push("'")
     let run_ok = try {
-        let _ = std.sys.Process.run(std.sys.command("/bin/sh").arg("-c").arg(sh_cmd))?
+        let cmd_obj = std.sys.command("/bin/sh")
+        std.sys.arg(mut cmd_obj, "-c")
+        std.sys.arg(mut cmd_obj, sh_cmd)
+        let _ = std.sys.Process.run(cmd_obj)?
         true
     } catch {
         _ => false,
@@ -196,21 +202,16 @@ priv fn transform_one_table(ct: gif.ColorTable, cmd: str) -> gif.ColorTable need
         },
     }
     let _ = try std.sys.Fs.remove(out_tmp)
-    let out_str = try {
-        std.text.from_bytes(out_bytes)?
-    } catch {
-        _ => fail cli.CliError { msg: "--transform-colormap: invalid UTF-8 output" },
-    }
     let new_cols: Vec<gif.Rgb> = Vec.with_capacity<gif.Rgb>(ct.colors.len())
     let pos: u64 = 0u64
     for _ in 0..ct.colors.len() {
-        let .Some(r) = parse_u8_ws(out_str, mut pos) else {
+        let .Some(r) = parse_u8_ws(out_bytes.view_of(), mut pos) else {
             fail cli.CliError { msg: "--transform-colormap: invalid RGB output" }
         }
-        let .Some(g) = parse_u8_ws(out_str, mut pos) else {
+        let .Some(g) = parse_u8_ws(out_bytes.view_of(), mut pos) else {
             fail cli.CliError { msg: "--transform-colormap: invalid RGB output" }
         }
-        let .Some(b) = parse_u8_ws(out_str, mut pos) else {
+        let .Some(b) = parse_u8_ws(out_bytes.view_of(), mut pos) else {
             fail cli.CliError { msg: "--transform-colormap: invalid RGB output" }
         }
         new_cols.push(gif.Rgb { r, g, b })
