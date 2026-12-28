@@ -1703,10 +1703,10 @@ priv fn optimize_rgba_nodisp(gif: GifFile, level: u8, keep_empty: bool) -> Optio
     .Some(result)
 }
 
-/// Fast path for animations where every frame (except possibly the last) uses `disposal == 2`
-/// or `disposal == 3` and is non-interlaced: each frame starts on an empty transparent canvas,
-/// draws its own pixels independently, and clears its own rectangle back to transparent.
-/// Preserves exact pixels, timing, palettes, and extensions with zero LZW decode/encode.
+/// Fast path for transparent, non-interlaced `disposal == 3` (`previous`) animations whose
+/// frame rectangles shift across frames (so frames cannot collapse onto a static `disposal == 1`
+/// canvas without leaving stale pixels behind). Preserves exact pixels, timing, palettes,
+/// and extensions while avoiding redundant full-screen RGBA compositing and re-encoding.
 priv fn try_optimize_disposed_independent(gif: GifFile, level: u8) -> Option<GifFile> fails { GifError } {
     let n = gif.frames.len()
     if n < 2 {
@@ -1714,13 +1714,21 @@ priv fn try_optimize_disposed_independent(gif: GifFile, level: u8) -> Option<Gif
     }
     let sw = gif.screen.width.to_u64()
     let sh = gif.screen.height.to_u64()
+    let any_shifted = false
+    let prev_l = gif.frames[0].left
+    let prev_t = gif.frames[0].top
+    let prev_w = gif.frames[0].width
+    let prev_h = gif.frames[0].height
     for i in 0..n {
         let f = gif.frames[i]
         if f.interlaced {
             return .None
         }
         let gce = gce_or_default(f.gce, 0u8)
-        if i + 1 < n && gce.disposal != 2u8 && gce.disposal != 3u8 {
+        if i + 1 < n && gce.disposal != 3u8 {
+            return .None
+        }
+        if gce.transparent_index.is_none() {
             return .None
         }
         if f.width.to_u64() == 0u64 || f.height.to_u64() == 0u64 {
@@ -1729,6 +1737,16 @@ priv fn try_optimize_disposed_independent(gif: GifFile, level: u8) -> Option<Gif
         if f.left.to_u64() + f.width.to_u64() > sw || f.top.to_u64() + f.height.to_u64() > sh {
             return .None
         }
+        if i > 0 && (f.left != prev_l || f.top != prev_t || f.width != prev_w || f.height != prev_h) {
+            any_shifted = true
+        }
+        prev_l = f.left
+        prev_t = f.top
+        prev_w = f.width
+        prev_h = f.height
+    }
+    if !any_shifted {
+        return .None
     }
     let out_frames: Vec<Frame> = Vec.with_capacity<Frame>(n)
     for i in 0..n {

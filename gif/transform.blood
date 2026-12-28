@@ -1144,6 +1144,116 @@ priv fn try_resize_subrects_direct(
     .Some(res)
 }
 
+/// Computes the union opaque bounding box across all frame sub-rectangles without full-screen RGBA expansion.
+priv fn try_crop_transparency_subrects(gif: GifFile, spec: TransformSpec) -> Option<GifFile> fails { GifError } {
+    let sw = gif.screen.width.to_u64()
+    let sh = gif.screen.height.to_u64()
+    if sw == 0u64 || sh == 0u64 {
+        return .None
+    }
+    let found = false
+    let min_x = sw
+    let min_y = sh
+    let max_x: u64 = 0u64
+    let max_y: u64 = 0u64
+    let dec_scratch = LzwDecodeScratch.new()
+    let dec_out: Vec<u8> = []
+
+    for frame in gif.frames {
+        let fl = frame.left.to_u64()
+        let ft = frame.top.to_u64()
+        let fw = frame.width.to_u64()
+        let fh = frame.height.to_u64()
+        if fw == 0u64 || fh == 0u64 || fl >= sw || ft >= sh {
+            continue
+        }
+        let gce = gce_or_default(frame.gce, 0u8)
+        let x_lim = if fl + fw <= sw { fw } else { sw - fl }
+        let y_lim = if ft + fh <= sh { fh } else { sh - ft }
+        match gce.transparent_index {
+            .None => {
+                // Entire clipped sub-rectangle is opaque; no LZW decode needed
+                if !found {
+                    found = true
+                    min_x = fl
+                    min_y = ft
+                    max_x = fl + x_lim - 1u64
+                    max_y = ft + y_lim - 1u64
+                } else {
+                    if fl < min_x { min_x = fl }
+                    if ft < min_y { min_y = ft }
+                    if fl + x_lim - 1u64 > max_x { max_x = fl + x_lim - 1u64 }
+                    if ft + y_lim - 1u64 > max_y { max_y = ft + y_lim - 1u64 }
+                }
+            },
+            .Some(ti) => {
+                let total = fw * fh
+                let inter = decode_frame_into(frame, mut dec_scratch, mut dec_out)?
+                let raw_idx: [u8] = if frame.interlaced { inter.view_of() } else { dec_out.view_of()[0..total] }
+                for ly in 0..y_lim {
+                    let row = ly * fw
+                    for lx in 0..x_lim {
+                        if raw_idx[row + lx] != ti {
+                            let gx = fl + lx
+                            let gy = ft + ly
+                            if !found {
+                                found = true
+                                min_x = gx
+                                min_y = gy
+                                max_x = gx
+                                max_y = gy
+                            } else {
+                                if gx < min_x { min_x = gx }
+                                if gy < min_y { min_y = gy }
+                                if gx > max_x { max_x = gx }
+                                if gy > max_y { max_y = gy }
+                            }
+                        }
+                    }
+                }
+            },
+        }
+        // Early exit once union bbox already covers the entire logical screen
+        if found && min_x == 0u64 && min_y == 0u64 && max_x + 1u64 == sw && max_y + 1u64 == sh {
+            break
+        }
+    }
+
+    if !found {
+        return .None
+    }
+    let bb = CropRect { x: min_x, y: min_y, w: max_x - min_x + 1u64, h: max_y - min_y + 1u64 }
+    let full_screen = bb.x == 0u64 && bb.y == 0u64 && bb.w == sw && bb.h == sh
+    if full_screen && spec.crop.is_none() && !spec.flip_h && !spec.flip_v && spec.rotate_deg == 0u16 {
+        return .Some(build_result_gif(gif, move clone_color_table_opt(gif.screen.global_color_table), move clone_frames(gif.frames.view_of())))
+    }
+    let eff_crop: Option<CropRect> = if full_screen {
+        spec.crop
+    } else if spec.crop is .Some(cr) {
+        let rx1 = if bb.x > cr.x { bb.x } else { cr.x }
+        let ry1 = if bb.y > cr.y { bb.y } else { cr.y }
+        let rx2 = if bb.x + bb.w < cr.x + cr.w { bb.x + bb.w } else { cr.x + cr.w }
+        let ry2 = if bb.y + bb.h < cr.y + cr.h { bb.y + bb.h } else { cr.y + cr.h }
+        if rx2 <= rx1 || ry2 <= ry1 {
+            return .None
+        }
+        .Some(CropRect { x: rx1, y: ry1, w: rx2 - rx1, h: ry2 - ry1 })
+    } else {
+        .Some(bb)
+    }
+    let sub_spec = TransformSpec {
+        crop: eff_crop,
+        crop_transparency: false,
+        flip_h: spec.flip_h,
+        flip_v: spec.flip_v,
+        rotate_deg: spec.rotate_deg,
+        resize: .None,
+        resize_method: spec.resize_method,
+        resize_colors: .None,
+    }
+    try_transform_subrects_direct(gif, sub_spec)?
+}
+
 /// Applies crop, crop-transparency, flip, rotate, and resize/scale to `gif`.
 pub fn apply_transforms(
     gif: GifFile,
@@ -1160,9 +1270,13 @@ pub fn apply_transforms(
         .None => false,
         _ => true,
     }
-    // Direct sub-rect u8 fast path for crop / flip / rotate (no canvas compositing!)
-    if !has_resize && !spec.crop_transparency && spec.resize_colors.is_none() {
-        if try_transform_subrects_direct(gif, spec)? is .Some(fast_res) {
+    // Direct sub-rect u8 fast path for crop / crop-transparency / flip / rotate (no canvas compositing!)
+    if !has_resize && spec.resize_colors.is_none() {
+        if spec.crop_transparency {
+            if try_crop_transparency_subrects(gif, spec)? is .Some(fast_res) {
+                return fast_res
+            }
+        } else if try_transform_subrects_direct(gif, spec)? is .Some(fast_res) {
             return fast_res
         }
     }
