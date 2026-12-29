@@ -16,7 +16,11 @@ if ! command -v blood >/dev/null 2>&1; then
 fi
 
 if [[ -z "${BLOOD_WASM_LD:-}" ]]; then
-    for cand in wasm-ld wasm-ld-19 /usr/lib/llvm-19/bin/wasm-ld; do
+    for cand in \
+        wasm-ld-23 /usr/lib/llvm-23/bin/wasm-ld \
+        wasm-ld-22 /usr/lib/llvm-22/bin/wasm-ld \
+        wasm-ld-21 /usr/lib/llvm-21/bin/wasm-ld \
+        wasm-ld wasm-ld-19 /usr/lib/llvm-19/bin/wasm-ld; do
         if command -v "$cand" >/dev/null 2>&1; then
             export BLOOD_WASM_LD="$(command -v "$cand")"
             break

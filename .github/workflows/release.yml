@@ -22,7 +22,16 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang gifsicle lld binaryen
+          sudo apt-get install -y --no-install-recommends clang gifsicle binaryen
+          if ! command -v wasm-ld-22 >/dev/null 2>&1 && ! command -v wasm-ld-23 >/dev/null 2>&1; then
+            if ! sudo apt-get install -y --no-install-recommends lld-22; then
+              codename="$(. /etc/os-release && echo "$VERSION_CODENAME")"
+              curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc >/dev/null
+              echo "deb http://apt.llvm.org/${codename}/ llvm-toolchain-${codename}-22 main" | sudo tee /etc/apt/sources.list.d/llvm-22.list >/dev/null
+              sudo apt-get update
+              sudo apt-get install -y --no-install-recommends lld-22
+            fi
+          fi
 
       - name: Cache Blood toolchain
         id: cache-blood
