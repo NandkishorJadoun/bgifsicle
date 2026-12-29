@@ -266,78 +266,6 @@ pub fn lzw_decode_raw_into(
     out_pos
 }
 
-@cold
-priv fn flush_blk_full(mut blk: Vec<u8>, mut out: std.bytes.Bytes) {
-    blk[0] = 255u8
-    out.push_bytes(blk.view_of()[0..256u64])
-}
-
-/// Writes one LZW code (`code_size` in `3..=12`, `bit_count` in `0..=7`) into the 255-byte
-/// staging buffer `blk[1..256]`, flushing `out` only once every 255 bytes (zero per-byte regrow).
-@overflow(wrap)
-@inline(always)
-priv fn emit_blk_code(
-    code: u64,
-    code_size: u64,
-    mut bit_buf: u64,
-    mut bit_count: u64,
-    mut blk: Vec<u8>,
-    mut blk_len: u64,
-    mut out: std.bytes.Bytes,
-) {
-    bit_buf = bit_buf | (code << bit_count)
-    bit_count = bit_count + code_size
-    if bit_count >= 8 {
-        blk_len = blk_len + 1u64
-        blk[blk_len] = (bit_buf & 0xFFu64).to_u8()
-        if blk_len == 255u64 {
-            flush_blk_full(mut blk, mut out)
-            blk_len = 0u64
-        }
-        bit_buf = bit_buf >> 8
-        bit_count = bit_count - 8
-        if bit_count >= 8 {
-            blk_len = blk_len + 1u64
-            blk[blk_len] = (bit_buf & 0xFFu64).to_u8()
-            if blk_len == 255u64 {
-                flush_blk_full(mut blk, mut out)
-                blk_len = 0u64
-            }
-            bit_buf = bit_buf >> 8
-            bit_count = bit_count - 8
-        }
-    }
-}
-
-@overflow(wrap)
-priv fn finish_blk_code(
-    code: u64,
-    code_size: u64,
-    mut bit_buf: u64,
-    mut bit_count: u64,
-    mut blk: Vec<u8>,
-    mut blk_len: u64,
-    mut out: std.bytes.Bytes,
-) {
-    bit_buf = bit_buf | (code << bit_count)
-    bit_count = bit_count + code_size
-    while bit_count > 0 {
-        blk_len = blk_len + 1u64
-        blk[blk_len] = (bit_buf & 0xFFu64).to_u8()
-        if blk_len == 255u64 {
-            flush_blk_full(mut blk, mut out)
-            blk_len = 0u64
-        }
-        bit_buf = bit_buf >> 8
-        bit_count = if bit_count >= 8 { bit_count - 8 } else { 0u64 }
-    }
-    if blk_len > 0u64 {
-        blk[0] = blk_len.to_u8()
-        out.push_bytes(blk.view_of()[0..(blk_len + 1u64)])
-    }
-    out.push_byte(0u8)
-}
-
 /// Decodes GIF LZW compressed image data (LSB-first bit stream) reusing scratch buffers.
 pub fn lzw_decode_reuse(
     min_code_size: u8,
@@ -421,7 +349,9 @@ pub fn lzw_encode_sub_blocks_reuse(
     let plen = pixels.len()
     let est = if plen > 1024 { (plen / 2) + 64 } else if plen > 16 { plen + 16 } else { 24 }
     let out = std.bytes.Bytes.with_capacity(est)
+    let blk_hdr: u64 = 0u64
     let blk_len: u64 = 0u64
+    out.push_byte(0u8)
 
     let bit_buf: u64 = 0
     let bit_count: u64 = 0
@@ -430,17 +360,20 @@ pub fn lzw_encode_sub_blocks_reuse(
     let next_limit: u64 = 1u64 << code_size
     let used_len: u64 = 0u64
 
-    emit_blk_code(clear_code, code_size, mut bit_buf, mut bit_count, mut scratch.blk, mut blk_len, mut out)
+    bit_buf = bit_buf | (clear_code << bit_count)
+    bit_count = bit_count + code_size
 
     if plen > 0 {
         let ent: u64 = pixels[0].to_u64()
+        let tbl_slice = scratch.table.items.slice_mut(0u64, 16384u64)
         for i in 1..plen {
             let k: u64 = pixels[i].to_u64()
-            let key: u32 = ((ent << 20) | (k << 12)).to_u32()
-            let slot: u64 = ((ent << 5) ^ (ent >> 1) ^ (k * 40503u64)) & hash_mask
+            let ek: u32 = ((ent << 8) | k).to_u32()
+            let key: u32 = ek << 12
+            let slot: u64 = ((ek * 2654435761u32) >> 18).to_u64()
 
             let (found, empty_slot): (u32, u64) = loop (s: u64 = slot) {
-                let existing = scratch.table[s]
+                let existing = tbl_slice[s]
                 if existing == 0u32 {
                     break (0u32, s)
                 }
@@ -453,9 +386,20 @@ pub fn lzw_encode_sub_blocks_reuse(
             if found != 0u32 {
                 ent = found.to_u64()
             } else {
-                emit_blk_code(ent, code_size, mut bit_buf, mut bit_count, mut scratch.blk, mut blk_len, mut out)
+                bit_buf = bit_buf | (ent << bit_count)
+                bit_count = bit_count + code_size
+                if bit_count >= 32u64 {
+                    if blk_len <= 251u64 {
+                        out.push_u32_le(bit_buf.to_u32())
+                        blk_len = blk_len + 4u64
+                    } else {
+                        flush_u32_boundary(bit_buf.to_u32(), mut blk_hdr, mut blk_len, mut out)
+                    }
+                    bit_buf = bit_buf >> 32
+                    bit_count = bit_count - 32u64
+                }
                 if next_code < max_table {
-                    scratch.table[empty_slot] = key | next_code.to_u32()
+                    tbl_slice[empty_slot] = key | next_code.to_u32()
                     scratch.used[used_len] = empty_slot.to_u16()
                     used_len = used_len + 1u64
                     next_code = next_code + 1
@@ -464,9 +408,22 @@ pub fn lzw_encode_sub_blocks_reuse(
                         next_limit = next_limit << 1
                     }
                 } else {
-                    emit_blk_code(clear_code, code_size, mut bit_buf, mut bit_count, mut scratch.blk, mut blk_len, mut out)
+                    bit_buf = bit_buf | (clear_code << bit_count)
+                    bit_count = bit_count + code_size
+                    if bit_count >= 32u64 {
+                        if blk_len <= 251u64 {
+                            out.push_u32_le(bit_buf.to_u32())
+                            blk_len = blk_len + 4u64
+                        } else {
+                            flush_u32_boundary(bit_buf.to_u32(), mut blk_hdr, mut blk_len, mut out)
+                        }
+                        bit_buf = bit_buf >> 32
+                        bit_count = bit_count - 32u64
+                    }
                     scratch.used_len = used_len
-                    clear_encode_table(mut scratch)
+                    for ci in 0..16384u64 {
+                        tbl_slice[ci] = 0u32
+                    }
                     used_len = 0u64
                     code_size = min_code_size.to_u64() + 1
                     next_code = end_code + 1
@@ -475,12 +432,85 @@ pub fn lzw_encode_sub_blocks_reuse(
                 ent = k
             }
         }
-        emit_blk_code(ent, code_size, mut bit_buf, mut bit_count, mut scratch.blk, mut blk_len, mut out)
+        bit_buf = bit_buf | (ent << bit_count)
+        bit_count = bit_count + code_size
+        if bit_count >= 32u64 {
+            if blk_len <= 251u64 {
+                out.push_u32_le(bit_buf.to_u32())
+                blk_len = blk_len + 4u64
+            } else {
+                flush_u32_boundary(bit_buf.to_u32(), mut blk_hdr, mut blk_len, mut out)
+            }
+            bit_buf = bit_buf >> 32
+            bit_count = bit_count - 32u64
+        }
     }
 
     scratch.used_len = used_len
-    finish_blk_code(end_code, code_size, mut bit_buf, mut bit_count, mut scratch.blk, mut blk_len, mut out)
+    finish_direct_blk(end_code, code_size, mut bit_buf, mut bit_count, mut blk_hdr, mut blk_len, mut out)
     std.bytes.Bytes.into_vec(move out)
+}
+
+@inline(always)
+priv fn set_blk_hdr(mut out: std.bytes.Bytes, pos: u64, val: u8) {
+    let h = out.slice_mut(pos, pos + 1u64)
+    h[0] = val
+}
+
+@cold
+priv fn flush_u32_boundary(
+    val: u32,
+    mut blk_hdr: u64,
+    mut blk_len: u64,
+    mut out: std.bytes.Bytes,
+) {
+    let v = val
+    let rem = 4u64
+    while rem > 0u64 {
+        if blk_len == 255u64 {
+            set_blk_hdr(mut out, blk_hdr, 255u8)
+            blk_hdr = out.len()
+            out.push_byte(0u8)
+            blk_len = 0u64
+        }
+        out.push_byte((v & 0xFFu32).to_u8())
+        v = v >> 8
+        blk_len = blk_len + 1u64
+        rem = rem - 1u64
+    }
+}
+
+@cold
+priv fn finish_direct_blk(
+    code: u64,
+    code_size: u64,
+    mut bit_buf: u64,
+    mut bit_count: u64,
+    mut blk_hdr: u64,
+    mut blk_len: u64,
+    mut out: std.bytes.Bytes,
+) {
+    bit_buf = bit_buf | (code << bit_count)
+    bit_count = bit_count + code_size
+    while bit_count > 0u64 {
+        if blk_len == 255u64 {
+            set_blk_hdr(mut out, blk_hdr, 255u8)
+            blk_hdr = out.len()
+            out.push_byte(0u8)
+            blk_len = 0u64
+        }
+        out.push_byte((bit_buf & 0xFFu64).to_u8())
+        blk_len = blk_len + 1u64
+        bit_buf = bit_buf >> 8
+        bit_count = if bit_count >= 8u64 { bit_count - 8u64 } else { 0u64 }
+    }
+    if blk_len > 0u64 {
+        set_blk_hdr(mut out, blk_hdr, blk_len.to_u8())
+    } else {
+        set_blk_hdr(mut out, blk_hdr, 0u8)
+        return
+    }
+    out.push_byte(0u8)
 }
 
 /// Fused remap + LZW encode directly into contiguous GIF wire sub-blocks.
@@ -507,7 +537,9 @@ pub fn lzw_encode_remapped_sub_blocks_reuse(
     let plen = pixels.len()
     let est = if plen > 1024 { (plen / 2) + 64 } else if plen > 16 { plen + 16 } else { 24 }
     let out = std.bytes.Bytes.with_capacity(est)
+    let blk_hdr: u64 = 0u64
     let blk_len: u64 = 0u64
+    out.push_byte(0u8)
 
     let bit_buf: u64 = 0
     let bit_count: u64 = 0
@@ -516,17 +548,20 @@ pub fn lzw_encode_remapped_sub_blocks_reuse(
     let next_limit: u64 = 1u64 << code_size
     let used_len: u64 = 0u64
 
-    emit_blk_code(clear_code, code_size, mut bit_buf, mut bit_count, mut scratch.blk, mut blk_len, mut out)
+    bit_buf = bit_buf | (clear_code << bit_count)
+    bit_count = bit_count + code_size
 
     if plen > 0 {
         let ent: u64 = remap[pixels[0].to_u64()].to_u64()
+        let tbl_slice = scratch.table.items.slice_mut(0u64, 16384u64)
         for i in 1..plen {
             let k: u64 = remap[pixels[i].to_u64()].to_u64()
-            let key: u32 = ((ent << 20) | (k << 12)).to_u32()
-            let slot: u64 = ((ent << 5) ^ (ent >> 1) ^ (k * 40503u64)) & hash_mask
+            let ek: u32 = ((ent << 8) | k).to_u32()
+            let key: u32 = ek << 12
+            let slot: u64 = ((ek * 2654435761u32) >> 18).to_u64()
 
             let (found, empty_slot): (u32, u64) = loop (s: u64 = slot) {
-                let existing = scratch.table[s]
+                let existing = tbl_slice[s]
                 if existing == 0u32 {
                     break (0u32, s)
                 }
@@ -539,9 +574,20 @@ pub fn lzw_encode_remapped_sub_blocks_reuse(
             if found != 0u32 {
                 ent = found.to_u64()
             } else {
-                emit_blk_code(ent, code_size, mut bit_buf, mut bit_count, mut scratch.blk, mut blk_len, mut out)
+                bit_buf = bit_buf | (ent << bit_count)
+                bit_count = bit_count + code_size
+                if bit_count >= 32u64 {
+                    if blk_len <= 251u64 {
+                        out.push_u32_le(bit_buf.to_u32())
+                        blk_len = blk_len + 4u64
+                    } else {
+                        flush_u32_boundary(bit_buf.to_u32(), mut blk_hdr, mut blk_len, mut out)
+                    }
+                    bit_buf = bit_buf >> 32
+                    bit_count = bit_count - 32u64
+                }
                 if next_code < max_table {
-                    scratch.table[empty_slot] = key | next_code.to_u32()
+                    tbl_slice[empty_slot] = key | next_code.to_u32()
                     scratch.used[used_len] = empty_slot.to_u16()
                     used_len = used_len + 1u64
                     next_code = next_code + 1
@@ -550,9 +596,22 @@ pub fn lzw_encode_remapped_sub_blocks_reuse(
                         next_limit = next_limit << 1
                     }
                 } else {
-                    emit_blk_code(clear_code, code_size, mut bit_buf, mut bit_count, mut scratch.blk, mut blk_len, mut out)
+                    bit_buf = bit_buf | (clear_code << bit_count)
+                    bit_count = bit_count + code_size
+                    if bit_count >= 32u64 {
+                        if blk_len <= 251u64 {
+                            out.push_u32_le(bit_buf.to_u32())
+                            blk_len = blk_len + 4u64
+                        } else {
+                            flush_u32_boundary(bit_buf.to_u32(), mut blk_hdr, mut blk_len, mut out)
+                        }
+                        bit_buf = bit_buf >> 32
+                        bit_count = bit_count - 32u64
+                    }
                     scratch.used_len = used_len
-                    clear_encode_table(mut scratch)
+                    for ci in 0..16384u64 {
+                        tbl_slice[ci] = 0u32
+                    }
                     used_len = 0u64
                     code_size = min_code_size.to_u64() + 1
                     next_code = end_code + 1
@@ -561,11 +620,22 @@ pub fn lzw_encode_remapped_sub_blocks_reuse(
                 ent = k
             }
         }
-        emit_blk_code(ent, code_size, mut bit_buf, mut bit_count, mut scratch.blk, mut blk_len, mut out)
+        bit_buf = bit_buf | (ent << bit_count)
+        bit_count = bit_count + code_size
+        if bit_count >= 32u64 {
+            if blk_len <= 251u64 {
+                out.push_u32_le(bit_buf.to_u32())
+                blk_len = blk_len + 4u64
+            } else {
+                flush_u32_boundary(bit_buf.to_u32(), mut blk_hdr, mut blk_len, mut out)
+            }
+            bit_buf = bit_buf >> 32
+            bit_count = bit_count - 32u64
+        }
     }
 
     scratch.used_len = used_len
-    finish_blk_code(end_code, code_size, mut bit_buf, mut bit_count, mut scratch.blk, mut blk_len, mut out)
+    finish_direct_blk(end_code, code_size, mut bit_buf, mut bit_count, mut blk_hdr, mut blk_len, mut out)
     std.bytes.Bytes.into_vec(move out)
 }
 
@@ -595,7 +665,9 @@ pub fn lzw_encode_remapped_trans_sub_blocks_reuse(
     let plen = pixels.len()
     let est = if plen > 1024 { (plen / 2) + 64 } else if plen > 16 { plen + 16 } else { 24 }
     let out = std.bytes.Bytes.with_capacity(est)
+    let blk_hdr: u64 = 0u64
     let blk_len: u64 = 0u64
+    out.push_byte(0u8)
 
     let bit_buf: u64 = 0
     let bit_count: u64 = 0
@@ -605,7 +677,8 @@ pub fn lzw_encode_remapped_trans_sub_blocks_reuse(
     let used_len: u64 = 0u64
     let saw_trans = false
 
-    emit_blk_code(clear_code, code_size, mut bit_buf, mut bit_count, mut scratch.blk, mut blk_len, mut out)
+    bit_buf = bit_buf | (clear_code << bit_count)
+    bit_count = bit_count + code_size
 
     if plen > 0 {
         let p0 = pixels[0]
@@ -615,6 +688,7 @@ pub fn lzw_encode_remapped_trans_sub_blocks_reuse(
         } else {
             remap[p0.to_u64()].to_u64()
         }
+        let tbl_slice = scratch.table.items.slice_mut(0u64, 16384u64)
         for i in 1..plen {
             let pb = pixels[i]
             let k: u64 = if pb == trans_in {
@@ -623,11 +697,12 @@ pub fn lzw_encode_remapped_trans_sub_blocks_reuse(
             } else {
                 remap[pb.to_u64()].to_u64()
             }
-            let key: u32 = ((ent << 20) | (k << 12)).to_u32()
-            let slot: u64 = ((ent << 5) ^ (ent >> 1) ^ (k * 40503u64)) & hash_mask
+            let ek: u32 = ((ent << 8) | k).to_u32()
+            let key: u32 = ek << 12
+            let slot: u64 = ((ek * 2654435761u32) >> 18).to_u64()
 
             let (found, empty_slot): (u32, u64) = loop (s: u64 = slot) {
-                let existing = scratch.table[s]
+                let existing = tbl_slice[s]
                 if existing == 0u32 {
                     break (0u32, s)
                 }
@@ -640,9 +715,20 @@ pub fn lzw_encode_remapped_trans_sub_blocks_reuse(
             if found != 0u32 {
                 ent = found.to_u64()
             } else {
-                emit_blk_code(ent, code_size, mut bit_buf, mut bit_count, mut scratch.blk, mut blk_len, mut out)
+                bit_buf = bit_buf | (ent << bit_count)
+                bit_count = bit_count + code_size
+                if bit_count >= 32u64 {
+                    if blk_len <= 251u64 {
+                        out.push_u32_le(bit_buf.to_u32())
+                        blk_len = blk_len + 4u64
+                    } else {
+                        flush_u32_boundary(bit_buf.to_u32(), mut blk_hdr, mut blk_len, mut out)
+                    }
+                    bit_buf = bit_buf >> 32
+                    bit_count = bit_count - 32u64
+                }
                 if next_code < max_table {
-                    scratch.table[empty_slot] = key | next_code.to_u32()
+                    tbl_slice[empty_slot] = key | next_code.to_u32()
                     scratch.used[used_len] = empty_slot.to_u16()
                     used_len = used_len + 1u64
                     next_code = next_code + 1
@@ -651,9 +737,22 @@ pub fn lzw_encode_remapped_trans_sub_blocks_reuse(
                         next_limit = next_limit << 1
                     }
                 } else {
-                    emit_blk_code(clear_code, code_size, mut bit_buf, mut bit_count, mut scratch.blk, mut blk_len, mut out)
+                    bit_buf = bit_buf | (clear_code << bit_count)
+                    bit_count = bit_count + code_size
+                    if bit_count >= 32u64 {
+                        if blk_len <= 251u64 {
+                            out.push_u32_le(bit_buf.to_u32())
+                            blk_len = blk_len + 4u64
+                        } else {
+                            flush_u32_boundary(bit_buf.to_u32(), mut blk_hdr, mut blk_len, mut out)
+                        }
+                        bit_buf = bit_buf >> 32
+                        bit_count = bit_count - 32u64
+                    }
                     scratch.used_len = used_len
-                    clear_encode_table(mut scratch)
+                    for ci in 0..16384u64 {
+                        tbl_slice[ci] = 0u32
+                    }
                     used_len = 0u64
                     code_size = min_code_size.to_u64() + 1
                     next_code = end_code + 1
@@ -662,11 +761,22 @@ pub fn lzw_encode_remapped_trans_sub_blocks_reuse(
                 ent = k
             }
         }
-        emit_blk_code(ent, code_size, mut bit_buf, mut bit_count, mut scratch.blk, mut blk_len, mut out)
+        bit_buf = bit_buf | (ent << bit_count)
+        bit_count = bit_count + code_size
+        if bit_count >= 32u64 {
+            if blk_len <= 251u64 {
+                out.push_u32_le(bit_buf.to_u32())
+                blk_len = blk_len + 4u64
+            } else {
+                flush_u32_boundary(bit_buf.to_u32(), mut blk_hdr, mut blk_len, mut out)
+            }
+            bit_buf = bit_buf >> 32
+            bit_count = bit_count - 32u64
+        }
     }
 
     scratch.used_len = used_len
-    finish_blk_code(end_code, code_size, mut bit_buf, mut bit_count, mut scratch.blk, mut blk_len, mut out)
+    finish_direct_blk(end_code, code_size, mut bit_buf, mut bit_count, mut blk_hdr, mut blk_len, mut out)
     (std.bytes.Bytes.into_vec(move out), saw_trans)
 }
 
