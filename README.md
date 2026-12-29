@@ -87,11 +87,11 @@ blood build           # build the bgifsicle binary
 blood build --release # build an optimized release binary
 ```
 
-Run differential checks against `gifsicle 1.96` on the fixtures in [`tests/fixtures/`](tests/fixtures/README.md) and the deterministic perf regression gate (CI enforces `--stat min --min-ratio 0.80` on `--release --opt 3`):
+Run differential checks against `gifsicle 1.96` on the fixtures in [`tests/fixtures/`](tests/fixtures/README.md) and the deterministic perf regression gate (CI enforces `--stat min --min-ratio 1.10` on `--release --opt 3`):
 
 ```sh
 ./tests/diff_test.sh
-python3 tests/perf_bench.py --stat min --min-ratio 0.80
+python3 tests/perf_bench.py --stat min --min-ratio 1.10
 ```
 
 ## Performance vs `gifsicle 1.96`
@@ -141,7 +141,7 @@ Key fast paths behind these numbers:
 | `bgifsicle` (`blood build --release --opt z`) | 567,952 B (2.63×) |
 | `bgifsicle` (`BLOOD_CPU=native blood build --release --opt 3`) | 936,264 B (4.34×) |
 
-Measured on Linux x86_64 (`--opt z` from CI, `--opt 3` locally).
+Measured on Linux x86_64.
 
 ## Repository layout
 
@@ -162,7 +162,7 @@ Measured on Linux x86_64 (`--opt z` from CI, `--opt 3` locally).
 | `tests/diff_test.sh` | Differential test script against `/usr/bin/gifsicle` |
 | `tests/perf_bench.py` | Deterministic paired perf regression benchmark against `/usr/bin/gifsicle` (run in CI) |
 | `tests/fixtures/` | Committed deterministic `.gif` fixtures for differential tests |
-| `.github/workflows/ci.yml` | CI workflow (`check`, `test`, dead-code lint, `--opt z` size, `diff_test.sh`, `perf_bench.py`) |
+| `.github/workflows/ci.yml` | CI workflow (Linux & macOS: `test`, `--opt 3` build/size, `diff_test.sh`; Linux only: dead-code lint, `perf_bench.py`) |
 
 ## License
 
