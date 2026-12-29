@@ -1,0 +1,87 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  id-token: write
+
+env:
+  BLOOD_VERSION: "0.0.23"
+
+jobs:
+  build-and-publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang gifsicle lld binaryen
+
+      - name: Cache Blood toolchain
+        id: cache-blood
+        uses: actions/cache@v6.1.0
+        with:
+          path: ~/.blood
+          key: blood-linux-x86_64-${{ env.BLOOD_VERSION }}
+
+      - name: Install Blood toolchain
+        if: steps.cache-blood.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$HOME/.blood"
+          gh release download "v${BLOOD_VERSION}" \
+            --repo anomalyco/blood \
+            --pattern "blood-${BLOOD_VERSION}-linux-x86_64.tar.gz" \
+            --dir /tmp
+          tar -xzf "/tmp/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz" -C "$HOME/.blood"
+          rm -f "/tmp/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+
+      - name: Add Blood to PATH
+        run: echo "$HOME/.blood" >> "$GITHUB_PATH"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Upgrade npm for OIDC Trusted Publishing
+        run: npm install -g npm@latest
+
+      - name: Verify checks & tests
+        run: |
+          blood check
+          blood test
+
+      - name: Build native release binary (linux-x86_64)
+        run: |
+          blood build --release --opt 3 -o bgifsicle
+          tar -czf bgifsicle-linux-x86_64.tar.gz bgifsicle LICENSE README.md
+          sha256sum bgifsicle-linux-x86_64.tar.gz > bgifsicle-linux-x86_64.tar.gz.sha256
+
+      - name: Build WASM & test npm package
+        run: |
+          bash ./npm/scripts/build-wasm.sh
+          cd npm && npm test
+
+      - name: Upload GitHub Release assets
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            bgifsicle-linux-x86_64.tar.gz
+            bgifsicle-linux-x86_64.tar.gz.sha256
+            npm/bgifsicle.wasm
+
+      - name: Publish to npm (OIDC Trusted Publishing)
+        if: startsWith(github.ref, 'refs/tags/v')
+        working-directory: npm
+        run: npm publish --provenance --access public

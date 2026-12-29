@@ -1,0 +1,516 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>bgifsicle — Standalone WASM GIF Optimizer &amp; Benchmarks</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #0c0f14;
+      --panel: #141923;
+      --panel-2: #1a2130;
+      --border: #263042;
+      --text: #e8eef7;
+      --muted: #93a3ba;
+      --accent: #38bdf8;
+      --accent-2: #22c55e;
+      --warn: #f59e0b;
+      --bar-gs: #475569;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: Inter, ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    }
+    @media (prefers-color-scheme: light) {
+      :root {
+        --bg: #f8fafc;
+        --panel: #ffffff;
+        --panel-2: #f1f5f9;
+        --border: #dbe3ee;
+        --text: #0f172a;
+        --muted: #475569;
+        --accent: #0284c7;
+        --accent-2: #16a34a;
+        --bar-gs: #94a3b8;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: var(--sans);
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    .wrap { max-width: 1080px; margin: 0 auto; padding: 32px 20px 64px; }
+    header { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 16px; align-items: flex-end; margin-bottom: 28px; }
+    h1 { margin: 0; font-size: clamp(1.9rem, 3.6vw, 2.6rem); letter-spacing: -0.03em; }
+    h2 { margin: 0 0 12px; font-size: 1.25rem; letter-spacing: -0.02em; }
+    .subtitle { margin: 6px 0 0; color: var(--muted); max-width: 640px; }
+    .badges { display: flex; flex-wrap: wrap; gap: 8px; }
+    .badge {
+      font-family: var(--mono);
+      font-size: 0.78rem;
+      padding: 4px 10px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--panel);
+      color: var(--text);
+    }
+    .kpis {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+      gap: 12px;
+      margin-bottom: 28px;
+    }
+    .kpi {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px;
+    }
+    .kpi-value { font-size: 1.75rem; font-weight: 700; letter-spacing: -0.03em; color: var(--accent); }
+    .kpi-value.green { color: var(--accent-2); }
+    .kpi-label { font-size: 0.85rem; color: var(--muted); margin-top: 2px; }
+    section.card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 20px;
+      margin-bottom: 22px;
+    }
+    .tabs { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 16px; }
+    button {
+      font: inherit;
+      font-size: 0.88rem;
+      font-weight: 600;
+      padding: 7px 14px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--panel-2);
+      color: var(--text);
+      cursor: pointer;
+    }
+    button.active, button.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fff;
+    }
+    button:disabled { opacity: 0.55; cursor: not-allowed; }
+    .chart-row {
+      display: grid;
+      grid-template-columns: 160px 1fr 90px;
+      gap: 12px;
+      align-items: center;
+      margin-bottom: 10px;
+      font-size: 0.88rem;
+    }
+    .op-name { font-family: var(--mono); color: var(--text); }
+    .bar-track {
+      height: 18px;
+      background: var(--panel-2);
+      border-radius: 999px;
+      overflow: hidden;
+      position: relative;
+      border: 1px solid var(--border);
+    }
+    .bar-fill {
+      height: 100%;
+      border-radius: 999px;
+      background: linear-gradient(90deg, var(--accent), var(--accent-2));
+      transition: width 240ms ease;
+    }
+    .bar-fill.slow { background: var(--warn); }
+    .bar-val { font-family: var(--mono); text-align: right; font-weight: 600; }
+    .drop {
+      border: 1.5px dashed var(--border);
+      border-radius: 10px;
+      padding: 20px;
+      text-align: center;
+      background: var(--panel-2);
+      margin-bottom: 14px;
+      cursor: pointer;
+    }
+    .drop.dragover { border-color: var(--accent); }
+    .controls {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+      gap: 10px;
+      margin-bottom: 14px;
+    }
+    label.ctrl { display: flex; flex-direction: column; gap: 4px; font-size: 0.82rem; color: var(--muted); }
+    label.ctrl input, label.ctrl select {
+      font: inherit;
+      font-family: var(--mono);
+      padding: 6px 8px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+    }
+    .preview-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      gap: 14px;
+      margin-top: 14px;
+    }
+    .preview-box {
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px;
+      text-align: center;
+    }
+    .preview-box img { max-width: 100%; max-height: 280px; border-radius: 6px; }
+    .meta { font-family: var(--mono); font-size: 0.8rem; color: var(--muted); margin-top: 8px; }
+    pre.info {
+      font-family: var(--mono);
+      font-size: 0.78rem;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px;
+      overflow: auto;
+      max-height: 220px;
+      margin: 14px 0 0;
+    }
+    table { width: 100%; border-collapse: collapse; font-size: 0.85rem; margin-top: 14px; }
+    th, td { padding: 7px 10px; border-bottom: 1px solid var(--border); text-align: left; }
+    th.num, td.num { text-align: right; font-family: var(--mono); }
+    .muted { color: var(--muted); font-size: 0.85rem; }
+    code { font-family: var(--mono); font-size: 0.85em; }
+    footer { margin-top: 28px; color: var(--muted); font-size: 0.84rem; text-align: center; }
+    footer a { color: var(--accent); text-decoration: none; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div>
+        <h1>bgifsicle</h1>
+        <p class="subtitle">From-scratch rewrite of <code>gifsicle</code> in Blood. Zero-dependency, zero-import standalone WebAssembly for browsers, Node.js, and Bun.</p>
+      </div>
+      <div class="badges">
+        <span class="badge">v1.0.0</span>
+        <span class="badge">MIT</span>
+        <span class="badge">imports: []</span>
+        <span class="badge">npm i bgifsicle</span>
+      </div>
+    </header>
+
+    <div class="kpis">
+      <div class="kpi">
+        <div class="kpi-value green" id="kpi-wasm-speed">5.32×</div>
+        <div class="kpi-label">WASM geomean speedup vs <code>gifsicle-wasm-browser</code></div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-value" id="kpi-native-speed">1.64×</div>
+        <div class="kpi-label">Native geomean speedup vs <code>gifsicle 1.96</code></div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-value" id="kpi-size">128 KB</div>
+        <div class="kpi-label">Gzipped WASM (vs 145 KB Emscripten bundle)</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-value green">27 / 28</div>
+        <div class="kpi-label">WASM workloads faster (25 / 28 native)</div>
+      </div>
+    </div>
+
+    <section class="card">
+      <h2>Benchmark showcase</h2>
+      <p class="muted" id="bench-env">Deterministic synthetic fixtures from <code>tests/perf_bench.py</code> · min of 5 paired runs · <code>linux x64</code> · <code>Node v26.15.1</code></p>
+      <div class="tabs">
+        <button id="tab-wasm" class="active" type="button">WASM vs gifsicle-wasm-browser</button>
+        <button id="tab-native" type="button">Native vs gifsicle 1.96</button>
+      </div>
+      <div id="chart"></div>
+      <p class="muted" id="bench-note"></p>
+      <details>
+        <summary class="muted" style="cursor:pointer;">Show per-fixture results</summary>
+        <table>
+          <thead>
+            <tr>
+              <th>Fixture</th>
+              <th>Operation</th>
+              <th class="num">bgifsicle</th>
+              <th class="num" id="col-ref">gifsicle-wasm</th>
+              <th class="num">Speedup</th>
+              <th class="num">Out bytes</th>
+            </tr>
+          </thead>
+          <tbody id="detail-rows"></tbody>
+        </table>
+      </details>
+    </section>
+
+    <section class="card">
+      <h2>Try <code>bgifsicle</code> WASM locally</h2>
+      <div id="status" class="muted" style="margin-bottom:10px;">Loading WASM module…</div>
+      <div class="drop" id="drop">
+        <strong>Drop a GIF here</strong> or click to choose a file
+        <input id="file-input" type="file" accept="image/gif" hidden>
+      </div>
+      <div class="controls">
+        <label class="ctrl">Optimize level
+          <select id="opt-level">
+            <option value="3" selected>-O3 (smallest)</option>
+            <option value="2">-O2</option>
+            <option value="1">-O1</option>
+            <option value="0">-O0 (none)</option>
+          </select>
+        </label>
+        <label class="ctrl">Lossy (0 = lossless)
+          <input id="opt-lossy" type="number" min="0" max="200" value="0">
+        </label>
+        <label class="ctrl">Max colors (blank = keep)
+          <input id="opt-colors" type="number" min="2" max="256" placeholder="e.g. 64">
+        </label>
+        <label class="ctrl">Resize width (px)
+          <input id="opt-width" type="number" min="1" max="4096" placeholder="e.g. 320">
+        </label>
+        <label class="ctrl">Rotate
+          <select id="opt-rotate">
+            <option value="">None</option>
+            <option value="90">90°</option>
+            <option value="180">180°</option>
+            <option value="270">270°</option>
+          </select>
+        </label>
+        <label class="ctrl">Dither
+          <select id="opt-dither">
+            <option value="">Default</option>
+            <option value="true">On</option>
+            <option value="false">Off</option>
+          </select>
+        </label>
+      </div>
+      <div style="display:flex; gap:10px; flex-wrap:wrap; align-items:center;">
+        <button id="run-btn" class="primary" type="button" disabled>Optimize GIF</button>
+        <button id="dl-btn" type="button" disabled>Download output</button>
+        <span class="meta" id="run-meta"></span>
+      </div>
+      <div class="preview-grid" id="previews" hidden>
+        <div class="preview-box">
+          <div class="muted">Original</div>
+          <img id="img-in" alt="Original GIF preview">
+          <div class="meta" id="meta-in"></div>
+        </div>
+        <div class="preview-box">
+          <div class="muted">Optimized (bgifsicle WASM)</div>
+          <img id="img-out" alt="Optimized GIF preview">
+          <div class="meta" id="meta-out"></div>
+        </div>
+      </div>
+      <pre class="info" id="info-out" hidden></pre>
+    </section>
+
+    <footer>
+      <a href="https://github.com/NandkishorJadoun/bgifsicle">GitHub</a> ·
+      <a href="https://www.npmjs.com/package/bgifsicle">npm</a> ·
+      Built with <a href="https://blood-lang.org">Blood</a>
+    </footer>
+  </div>
+
+  <script type="module">
+    // Fallback snapshot from `node benchmarks/run.mjs` (refreshed dynamically when served over HTTP)
+    const FALLBACK_RESULTS = {
+      environment: { os: "linux x64", node: "v26.15.1", gifsicleVersion: "LCDF Gifsicle 1.96", runs: 5 },
+      sizes: {
+        bgifsicleWasmRawBytes: 281256,
+        bgifsicleWasmGzipBytes: 128148,
+        gifsicleWasmBrowserRawBytes: 341986,
+        gifsicleWasmBrowserGzipBytes: 144538
+      },
+      nativeSummary: {
+        total: 28, wins: 25, geomeanSpeedup: 1.64,
+        byOp: [
+          { op: "passthrough", cases: 4, wins: 4, geomeanSpeedup: 3.01 },
+          { op: "-O1", cases: 4, wins: 4, geomeanSpeedup: 1.77 },
+          { op: "-O2", cases: 4, wins: 4, geomeanSpeedup: 1.96 },
+          { op: "-O3", cases: 4, wins: 4, geomeanSpeedup: 2.00 },
+          { op: "--resize-width 200", cases: 4, wins: 4, geomeanSpeedup: 1.59 },
+          { op: "--colors 64", cases: 4, wins: 4, geomeanSpeedup: 1.16 },
+          { op: "--lossy=40", cases: 4, wins: 1, geomeanSpeedup: 0.82 }
+        ]
+      },
+      wasmSummary: {
+        total: 28, wins: 27, geomeanSpeedup: 5.32,
+        byOp: [
+          { op: "passthrough", cases: 4, wins: 4, geomeanSpeedup: 38.16 },
+          { op: "-O1", cases: 4, wins: 4, geomeanSpeedup: 8.42 },
+          { op: "-O2", cases: 4, wins: 4, geomeanSpeedup: 6.27 },
+          { op: "-O3", cases: 4, wins: 4, geomeanSpeedup: 7.18 },
+          { op: "--resize-width 200", cases: 4, wins: 4, geomeanSpeedup: 2.32 },
+          { op: "--colors 64", cases: 4, wins: 4, geomeanSpeedup: 2.55 },
+          { op: "--lossy=40", cases: 4, wins: 3, geomeanSpeedup: 1.41 }
+        ]
+      },
+      nativeRows: [],
+      wasmRows: []
+    };
+
+    let benchData = FALLBACK_RESULTS;
+    try {
+      let res = await fetch("./benchmarks/results.json");
+      if (!res.ok) res = await fetch("../benchmarks/results.json");
+      if (res.ok) benchData = await res.json();
+    } catch {
+      try {
+        const res = await fetch("../benchmarks/results.json");
+        if (res.ok) benchData = await res.json();
+      } catch { /* use fallback snapshot */ }
+    }
+
+    const fmtKb = (n) => `${(n / 1024).toFixed(0)} KB`;
+    document.getElementById("kpi-wasm-speed").textContent = `${benchData.wasmSummary.geomeanSpeedup.toFixed(2)}×`;
+    document.getElementById("kpi-native-speed").textContent = `${benchData.nativeSummary.geomeanSpeedup.toFixed(2)}×`;
+    document.getElementById("kpi-size").textContent = fmtKb(benchData.sizes.bgifsicleWasmGzipBytes);
+    document.getElementById("bench-env").innerHTML =
+      `Deterministic synthetic fixtures from <code>tests/perf_bench.py</code> · min of ${benchData.environment.runs} paired runs · <code>${benchData.environment.os}</code> · <code>Node ${benchData.environment.node}</code> · <code>${benchData.environment.gifsicleVersion}</code>`;
+
+    const chartEl = document.getElementById("chart");
+    const noteEl = document.getElementById("bench-note");
+    const rowsEl = document.getElementById("detail-rows");
+    const colRef = document.getElementById("col-ref");
+    const tabWasm = document.getElementById("tab-wasm");
+    const tabNative = document.getElementById("tab-native");
+
+    function renderBench(mode) {
+      const isWasm = mode === "wasm";
+      tabWasm.classList.toggle("active", isWasm);
+      tabNative.classList.toggle("active", !isWasm);
+      colRef.textContent = isWasm ? "gifsicle-wasm" : "gifsicle 1.96";
+
+      const summary = isWasm ? benchData.wasmSummary : benchData.nativeSummary;
+      const maxVal = Math.max(...summary.byOp.map((d) => Math.log2(Math.max(d.geomeanSpeedup, 1) + 1)));
+      chartEl.innerHTML = summary.byOp.map((d) => {
+        const pct = Math.max(4, Math.round((Math.log2(Math.max(d.geomeanSpeedup, 0.5) + 1) / maxVal) * 100));
+        const slowClass = d.geomeanSpeedup < 1 ? "slow" : "";
+        return `<div class="chart-row">
+          <div class="op-name">${d.op}</div>
+          <div class="bar-track"><div class="bar-fill ${slowClass}" style="width:${pct}%"></div></div>
+          <div class="bar-val">${d.geomeanSpeedup.toFixed(2)}×</div>
+        </div>`;
+      }).join("");
+
+      noteEl.textContent = isWasm
+        ? "Log-scaled speedup bars (higher = bgifsicle faster). Both WASM modules ran in-process without Worker spawn overhead; gifsicle-wasm-browser re-initializes Emscripten per call while bgifsicle stays instantiated once."
+        : "Log-scaled speedup bars (higher = bgifsicle faster). Paired interleaved CLI runs comparing native bgifsicle (--release --opt 3) against system gifsicle.";
+
+      const rows = isWasm ? benchData.wasmRows : benchData.nativeRows;
+      rowsEl.innerHTML = rows.length === 0
+        ? `<tr><td colspan="6" class="muted">Serve the repo over HTTP to load per-fixture rows from <code>benchmarks/results.json</code>.</td></tr>`
+        : rows.map((r) => `<tr>
+            <td><code>${r.fixture}</code></td>
+            <td><code>${r.op}</code></td>
+            <td class="num">${r.bgMs.toFixed(2)} ms</td>
+            <td class="num">${(isWasm ? r.gsWasmMs : r.gsMs).toFixed(2)} ms</td>
+            <td class="num"><strong>${r.speedup.toFixed(2)}×</strong></td>
+            <td class="num">${fmtKb(r.bgOutBytes)}</td>
+          </tr>`).join("");
+    }
+
+    tabWasm.addEventListener("click", () => renderBench("wasm"));
+    tabNative.addEventListener("click", () => renderBench("native"));
+    renderBench("wasm");
+
+    // --- Interactive WASM playground ---
+    const statusEl = document.getElementById("status");
+    const runBtn = document.getElementById("run-btn");
+    const dlBtn = document.getElementById("dl-btn");
+    const dropEl = document.getElementById("drop");
+    const fileInput = document.getElementById("file-input");
+    const previewsEl = document.getElementById("previews");
+    const infoOut = document.getElementById("info-out");
+    const runMeta = document.getElementById("run-meta");
+
+    let api = null;
+    let inputBytes = null;
+    let inputName = "input.gif";
+    let outputBytes = null;
+    let inUrl = null;
+    let outUrl = null;
+
+    try {
+      try {
+        api = await import("./npm/dist/index.js");
+      } catch {
+        api = await import("../npm/dist/index.js");
+      }
+      await api.init();
+      statusEl.textContent = "Ready — runs 100% locally in your browser via standalone bgifsicle.wasm.";
+    } catch (err) {
+      statusEl.textContent = `Serve this repo over HTTP (with npm/bgifsicle.wasm built) to run the live playground (${err.message}).`;
+    }
+
+    function setInputFile(file) {
+      if (!file) return;
+      inputName = file.name || "input.gif";
+      file.arrayBuffer().then((ab) => {
+        inputBytes = new Uint8Array(ab);
+        if (inUrl) URL.revokeObjectURL(inUrl);
+        inUrl = URL.createObjectURL(new Blob([inputBytes], { type: "image/gif" }));
+        document.getElementById("img-in").src = inUrl;
+        document.getElementById("meta-in").textContent = `${inputName} · ${(inputBytes.length / 1024).toFixed(1)} KB`;
+        previewsEl.hidden = false;
+        runBtn.disabled = !api;
+        if (api) {
+          infoOut.hidden = false;
+          infoOut.textContent = api.info(inputBytes);
+        }
+      });
+    }
+
+    dropEl.addEventListener("click", () => fileInput.click());
+    dropEl.addEventListener("dragover", (e) => { e.preventDefault(); dropEl.classList.add("dragover"); });
+    dropEl.addEventListener("dragleave", () => dropEl.classList.remove("dragover"));
+    dropEl.addEventListener("drop", (e) => {
+      e.preventDefault();
+      dropEl.classList.remove("dragover");
+      setInputFile(e.dataTransfer.files[0]);
+    });
+    fileInput.addEventListener("change", () => setInputFile(fileInput.files[0]));
+
+    runBtn.addEventListener("click", () => {
+      if (!api || !inputBytes) return;
+      const opts = { level: Number(document.getElementById("opt-level").value) };
+      const lossy = Number(document.getElementById("opt-lossy").value);
+      const colors = document.getElementById("opt-colors").value;
+      const width = document.getElementById("opt-width").value;
+      const rotate = document.getElementById("opt-rotate").value;
+      const dither = document.getElementById("opt-dither").value;
+      if (lossy > 0) opts.lossy = lossy;
+      if (colors) opts.colors = Number(colors);
+      if (width) opts.resizeWidth = Number(width);
+      if (rotate) opts.rotate = Number(rotate);
+      if (dither === "true") opts.dither = true;
+      if (dither === "false") opts.dither = false;
+
+      try {
+        const t0 = performance.now();
+        outputBytes = api.optimize(inputBytes, opts);
+        const dt = performance.now() - t0;
+        if (outUrl) URL.revokeObjectURL(outUrl);
+        outUrl = URL.createObjectURL(new Blob([outputBytes], { type: "image/gif" }));
+        document.getElementById("img-out").src = outUrl;
+        const delta = (((outputBytes.length - inputBytes.length) / inputBytes.length) * 100).toFixed(1);
+        document.getElementById("meta-out").textContent = `${(outputBytes.length / 1024).toFixed(1)} KB (${delta}%) · ${dt.toFixed(1)} ms`;
+        runMeta.textContent = `Flags: ${api.toArgs(opts).join(" ")}`;
+        infoOut.hidden = false;
+        infoOut.textContent = api.info(outputBytes);
+        dlBtn.disabled = false;
+      } catch (err) {
+        runMeta.textContent = err.message;
+      }
+    });
+
+    dlBtn.addEventListener("click", () => {
+      if (!outputBytes || !outUrl) return;
+      const a = document.createElement("a");
+      a.href = outUrl;
+      a.download = inputName.replace(/\.gif$/i, "") + ".min.gif";
+      a.click();
+    });
+  </script>
+</body>
+</html>

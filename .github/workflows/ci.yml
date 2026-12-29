@@ -33,7 +33,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang gifsicle
+          sudo apt-get install -y --no-install-recommends clang gifsicle lld binaryen
 
       - name: Cache gifsicle (macOS)
         if: runner.os == 'macOS'
@@ -108,3 +108,15 @@ jobs:
       - name: Performance regression check vs gifsicle
         if: matrix.primary
         run: python3 tests/perf_bench.py --stat min --min-ratio 1.10
+
+      - name: Setup Node.js for WASM npm package tests
+        if: matrix.primary
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Build WASM & test npm package
+        if: matrix.primary
+        run: |
+          bash ./npm/scripts/build-wasm.sh
+          cd npm && npm test

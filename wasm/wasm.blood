@@ -1,0 +1,310 @@
+namespace bgifsicle_wasm
+
+priv const STATUS_OK: u8 = 0u8
+priv const STATUS_ERR: u8 = 1u8
+priv const STATUS_NEED_SPACE: u8 = 2u8
+
+priv fn write_result(src: [u8], status_code: u8, mut out: [u8], mut status: [u8]) -> i32 {
+    let n = src.len()
+    if !status.is_empty() {
+        status[0] = status_code
+    }
+    if n > out.len() {
+        if !status.is_empty() {
+            status[0] = STATUS_NEED_SPACE
+        }
+        return -(n.to_i32())
+    }
+    for i in 0..n {
+        out[i] = src[i]
+    }
+    n.to_i32()
+}
+
+priv fn write_err(msg: str, mut out: [u8], mut status: [u8]) -> i32 {
+    let bytes = std.bytes.of_str(msg)
+    let n = bytes.len()
+    if n > out.len() {
+        if !status.is_empty() {
+            status[0] = STATUS_ERR
+        }
+        let m = out.len()
+        for i in 0..m {
+            out[i] = bytes[i]
+        }
+        return m.to_i32()
+    }
+    write_result(bytes.view_of(), STATUS_ERR, mut out, mut status)
+}
+
+priv fn parse_nul_args(args_bytes: [u8]) -> Vec<str> fails { bgifsicle.cli.CliError } {
+    let args: Vec<str> = []
+    let start: u64 = 0u64
+    let n = args_bytes.len()
+    for i in 0..n {
+        if args_bytes[i] == 0u8 {
+            if i > start {
+                let s = try {
+                    std.text.from_utf8_slice(args_bytes[start..i])?
+                } catch {
+                    _ => fail bgifsicle.cli.CliError { msg: "invalid UTF-8 argument" },
+                }
+                args.push(s)
+            }
+            start = i + 1u64
+        }
+    }
+    if start < n {
+        let s = try {
+            std.text.from_utf8_slice(args_bytes[start..n])?
+        } catch {
+            _ => fail bgifsicle.cli.CliError { msg: "invalid UTF-8 argument" },
+        }
+        args.push(s)
+    }
+    args
+}
+
+priv fn parse_blob_index(path: str, blob_count: u64) -> Option<u64> {
+    if path.len() < 2u64 || path.byte(0u64) != 0x40u8 { // '@'
+        return .None
+    }
+    let idx: u64 = 0u64
+    for i in 1u64..path.len() {
+        let b = path.byte(i)
+        if b < 0x30u8 || b > 0x39u8 {
+            return .None
+        }
+        idx = idx * 10u64 + (b - 0x30u8).to_u64()
+    }
+    if idx < blob_count { .Some(idx) } else { .None }
+}
+
+priv fn slice_blob(blobs: [u8], lengths: [u32], idx: u64) -> [u8] fails { bgifsicle.cli.CliError } {
+    if idx >= lengths.len() {
+        fail bgifsicle.cli.CliError { msg: "input index out of range" }
+    }
+    let off: u64 = 0u64
+    for i in 0..idx {
+        off = off + lengths[i].to_u64()
+    }
+    let len = lengths[idx].to_u64()
+    if off + len > blobs.len() {
+        fail bgifsicle.cli.CliError { msg: "input buffer length mismatch" }
+    }
+    blobs[off..(off + len)]
+}
+
+priv fn decode_blob(data: [u8], info_only: bool, multifile: bool) -> Vec<bgifsicle.gif.GifFile> fails { bgifsicle.gif.GifError } {
+    if multifile {
+        bgifsicle.gif.decode_gif_all(data, info_only)?
+    } else if info_only {
+        [bgifsicle.gif.decode_gif_info(data)?]
+    } else {
+        [bgifsicle.gif.decode_gif(data)?]
+    }
+}
+
+priv fn default_input_spec(path: str, opts: bgifsicle.cli.Options) -> bgifsicle.cli.InputSpec {
+    bgifsicle.cli.InputSpec {
+        path: path.clone(),
+        frame_specs: [],
+        name: opts.pending_name.clone(),
+        frame_names: [],
+        edits: opts.edits,
+        frame_edits: [],
+        comments: bgifsicle.cli.clone_strs(opts.pending_comments.view_of()),
+        frame_comments: [],
+        extensions: bgifsicle.gif.clone_extensions(opts.pending_extensions.view_of()),
+        frame_extensions: [],
+    }
+}
+
+priv fn load_specs_from_blobs(
+    specs: [bgifsicle.cli.InputSpec],
+    blobs: [u8],
+    lengths: [u32],
+    info_only: bool,
+    multifile: bool,
+) -> Vec<bgifsicle.gif.GifFile> fails { bgifsicle.cli.CliError, bgifsicle.gif.GifError } {
+    let out: Vec<bgifsicle.gif.GifFile> = Vec.with_capacity<bgifsicle.gif.GifFile>(specs.len())
+    for i in 0..specs.len() {
+        let idx = match parse_blob_index(specs[i].path, lengths.len()) {
+            .Some(n) => n,
+            .None => if specs[i].path == "-" && i < lengths.len() {
+                i
+            } else if i < lengths.len() && specs.len() == lengths.len() {
+                i
+            } else {
+                fail bgifsicle.cli.CliError { msg: "WASM input path must be @<index>" }
+            },
+        }
+        let data = slice_blob(blobs, lengths, idx)?
+        let gs = decode_blob(data, info_only, multifile)?
+        for g in move gs {
+            out.push(move g)
+        }
+    }
+    out
+}
+
+priv fn resolve_colormap_from_blobs(
+    name_opt: Option<str>,
+    blobs: [u8],
+    lengths: [u32],
+) -> Option<bgifsicle.gif.ColorTable> fails { bgifsicle.cli.CliError, bgifsicle.gif.GifError } {
+    let .Some(name) = name_opt else { return .None }
+    if bgifsicle.gif.builtin_colormap(name) is .Some(ct) {
+        return .Some(ct)
+    }
+    if parse_blob_index(name, lengths.len()) is .Some(idx) {
+        let data = slice_blob(blobs, lengths, idx)?
+        let g = bgifsicle.gif.decode_gif_info(data)?
+        if g.screen.global_color_table is .Some(gct) {
+            return .Some(gct)
+        }
+        if !g.frames.is_empty() {
+            if g.frames[0].local_color_table is .Some(lct) {
+                return .Some(bgifsicle.gif.clone_color_table(lct))
+            }
+        }
+        fail bgifsicle.cli.CliError { msg: "no color table found in colormap GIF" }
+    }
+    fail bgifsicle.cli.CliError { msg: "unsupported colormap in WASM mode (use web, gray, bw, or @index)" }
+}
+
+priv fn format_multi_info(
+    decoded: [bgifsicle.gif.GifFile],
+    specs: [bgifsicle.cli.InputSpec],
+    flags: bgifsicle.cli.InfoFlags,
+) -> Vec<u8> fails { bgifsicle.cli.CliError } {
+    let out = std.bytes.Bytes.new()
+    for i in 0..decoded.len() {
+        let label = if i < specs.len() && specs[i].path != "-" && !(decoded.len() == 1u64 && specs[i].path == "@0") {
+            specs[i].path
+        } else {
+            "<input>"
+        }
+        let fspecs = if i < specs.len() { specs[i].frame_specs.view_of() } else { [] }
+        let selected = bgifsicle.cli.select_frame_indices_for_gif(fspecs, decoded[i].frames.view_of())?
+        let text = bgifsicle.cli.format_info_ex(label, decoded[i], selected, flags)
+        out.push_bytes(std.bytes.of_str(text).view_of())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn execute(
+    args_bytes: [u8],
+    blobs: [u8],
+    lengths: [u32],
+    mut out: [u8],
+    mut status: [u8],
+) -> i32 {
+    let args = try {
+        parse_nul_args(args_bytes)?
+    } catch {
+        bgifsicle.cli.CliError { msg } => return write_err(msg, mut out, mut status),
+    }
+
+    let opts = try {
+        bgifsicle.cli.parse_args(args.view_of())?
+    } catch {
+        bgifsicle.cli.CliError { msg } => return write_err(msg, mut out, mut status),
+    }
+
+    if opts.show_help {
+        return write_result(std.bytes.of_str(bgifsicle.cli.help_text()).view_of(), STATUS_OK, mut out, mut status)
+    }
+    if opts.show_version {
+        return write_result(std.bytes.of_str("bgifsicle 1.0.0\n").view_of(), STATUS_OK, mut out, mut status)
+    }
+
+    if opts.mode == .Some(.Batch) {
+        return write_err("--batch is not supported in WASM mode", mut out, mut status)
+    }
+    if opts.mode == .Some(.Explode) || opts.mode == .Some(.ExplodeByName) {
+        return write_err("--explode is not supported in WASM mode", mut out, mut status)
+    }
+    if opts.transform_colormap.is_some() {
+        return write_err("--transform-colormap is not supported in WASM mode", mut out, mut status)
+    }
+
+    let info_only = opts.info_count == 1 && !opts.info_flags.size_info
+    let inputs_spec: Vec<bgifsicle.cli.InputSpec> = if opts.inputs.is_empty() {
+        if lengths.is_empty() {
+            return write_err("no input GIF data", mut out, mut status)
+        }
+        let s: Vec<bgifsicle.cli.InputSpec> = Vec.with_capacity<bgifsicle.cli.InputSpec>(lengths.len())
+        for i in 0..lengths.len() {
+            let path = "@"
+            std.text.push_u64(mut path, i)
+            s.push(default_input_spec(path, opts))
+        }
+        s
+    } else {
+        opts.inputs
+    }
+
+    let encoded = try {
+        let decoded = load_specs_from_blobs(inputs_spec.view_of(), blobs, lengths, info_only, opts.multifile)?
+        if opts.info_count == 1 {
+            format_multi_info(decoded.view_of(), inputs_spec.view_of(), opts.info_flags)?
+        } else {
+            let action_gifs: Vec<Vec<bgifsicle.gif.GifFile>> = Vec.with_capacity<Vec<bgifsicle.gif.GifFile>>(opts.actions.len())
+            for act in opts.actions {
+                let act_inputs: [bgifsicle.cli.InputSpec] = match act {
+                    .Delete(_) => [],
+                    .Append(ins) => ins.view_of(),
+                    .InsertBefore { target: _, inputs: ins } => ins.view_of(),
+                    .Replace { targets: _, inputs: ins } => ins.view_of(),
+                }
+                action_gifs.push(load_specs_from_blobs(act_inputs, blobs, lengths, false, false)?)
+            }
+
+            let cmap = resolve_colormap_from_blobs(opts.use_colormap, blobs, lengths)?
+            let base = bgifsicle.cli.apply_ops_owned(move decoded, inputs_spec.view_of(), move action_gifs, opts)?
+            bgifsicle.cli.apply_change_colors(mut base, opts.change_colors.view_of())
+            let cur = bgifsicle.gif.apply_transforms(mut base, opts.transform, opts.color_method, opts.dither)?
+            let cur2 = match cmap {
+                .Some(cm) => bgifsicle.gif.apply_use_colormap(move cur, cm, opts.use_exact_colormap, opts.dither, opts.gamma)?,
+                .None => match opts.colors {
+                    .Some(nc) => bgifsicle.gif.reduce_gif_colors(cur, nc, opts.dither, opts.color_method)?,
+                    .None => cur,
+                },
+            }
+            let cur3 = match opts.lossy {
+                .Some(l) if l > 0u64 => bgifsicle.gif.apply_lossy(cur2, l)?,
+                _ => cur2,
+            }
+            let final_gif = bgifsicle.gif.apply_optimize(move cur3, opts.optimize, opts.keep_empty)?
+            bgifsicle.gif.encode_gif_ex(final_gif, opts.careful)
+        }
+    } catch {
+        bgifsicle.cli.CliError { msg } => return write_err(msg, mut out, mut status),
+        e => return write_err(e.message(), mut out, mut status),
+    }
+
+    write_result(encoded.view_of(), STATUS_OK, mut out, mut status)
+}
+
+@export("bgifsicle_run")
+pub fn bgifsicle_run(
+    args_bytes: [u8],
+    gif_bytes: [u8],
+    mut out: [u8],
+    mut status: [u8],
+) -> i32 {
+    let lengths: [u32; 1] = [gif_bytes.len().to_u32()]
+    execute(args_bytes, gif_bytes, lengths, mut out, mut status)
+}
+
+@export("bgifsicle_run_multi")
+pub fn bgifsicle_run_multi(
+    args_bytes: [u8],
+    blobs: [u8],
+    lengths: [u32],
+    mut out: [u8],
+    mut status: [u8],
+) -> i32 {
+    execute(args_bytes, blobs, lengths, mut out, mut status)
+}
