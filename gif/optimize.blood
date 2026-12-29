@@ -126,6 +126,21 @@ priv fn copy_frame_with_gce(frame: Frame, disposal: u8, user_input: bool, ti: Op
     )
 }
 
+priv fn move_frame_with_gce(move frame: Frame, disposal: u8, user_input: bool, ti: Option<u8>, delay_cs: u16) -> Frame {
+    Frame {
+        left: frame.left,
+        top: frame.top,
+        width: frame.width,
+        height: frame.height,
+        interlaced: frame.interlaced,
+        sorted: frame.sorted,
+        local_color_table: frame.local_color_table,
+        gce: .Some(GraphicControlExt { disposal, user_input, transparent_index: ti, delay_cs }),
+        leading_extensions: frame.leading_extensions,
+        image_data: frame.image_data,
+    }
+}
+
 /// Decodes frame pixels into reusable `dec_out` without copying when non-interlaced.
 /// Returns non-empty `Vec<u8>` only when interlaced (caller picks `interlaced_buf` or `dec_out[0..total]`).
 pub fn decode_frame_into(
@@ -1356,8 +1371,7 @@ priv fn merge_delay_into_last(mut out_frames: Vec<Frame>, delay_cs: u16) {
 /// Diffs strictly inside each frame's `(left, top, width, height)` rect, mutates `canvas` in place,
 /// and encodes indices directly without RGB hashing or `PaletteLut`.
 @overflow(wrap)
-@overflow(wrap)
-priv fn optimize_indexed_nodisp(gif: GifFile, level: u8, keep_empty: bool) -> Option<(Vec<Frame>, Vec<bool>)> fails { GifError } {
+priv fn optimize_indexed_nodisp(mut gif: GifFile, level: u8, keep_empty: bool) -> Option<(Vec<Frame>, Vec<bool>)> fails { GifError } {
     let gct = match gif.screen.global_color_table {
         .Some(ct) => ct,
         .None => return .None,
@@ -1380,8 +1394,9 @@ priv fn optimize_indexed_nodisp(gif: GifFile, level: u8, keep_empty: bool) -> Op
     let dec_scratch = LzwDecodeScratch.new()
     let enc_scratch = LzwEncodeScratch.new()
     let out_frames: Vec<Frame> = Vec.with_capacity<Frame>(gif.frames.len())
+    let in_frames = std.mem.take(mut gif.frames)
 
-    for frame in gif.frames {
+    for frame in move in_frames {
         let gce = gce_or_default(frame.gce, 0u8)
         let trans_u16 = trans_sentinel(gce.transparent_index)
         let fl = frame.left.to_u64()
@@ -1525,7 +1540,7 @@ priv fn optimize_indexed_nodisp(gif: GifFile, level: u8, keep_empty: bool) -> Op
 
         if !frame.interlaced && frame.image_data.raw_sub_blocks.len() < best_sub.len() {
             record_used(mut global_used, indices, gce.transparent_index)
-            out_frames.push(copy_frame_with_gce(frame, 1u8, gce.user_input, gce.transparent_index, gce.delay_cs))
+            out_frames.push(move_frame_with_gce(move frame, 1u8, gce.user_input, gce.transparent_index, gce.delay_cs))
         } else {
             let w_used = if used_mask_winner { used_mask.view_of() } else { used_rect.view_of() }
             merge_used_flags(mut global_used, w_used, best_ti)
@@ -1544,7 +1559,14 @@ priv fn optimize_indexed_nodisp(gif: GifFile, level: u8, keep_empty: bool) -> Op
 /// Diffs strictly inside each frame's `(left, top, width, height)` rect, mutates `canvas` in place,
 /// and bypasses `extract_rect_pixels` / palette rebuild / raw re-encode when the bbox did not shrink.
 @overflow(wrap)
-priv fn optimize_rgba_nodisp(gif: GifFile, level: u8, keep_empty: bool) -> Option<GifFile> fails { GifError } {
+priv fn optimize_rgba_nodisp(mut gif: GifFile, level: u8, keep_empty: bool) -> Option<GifFile> fails { GifError } {
+    // Pre-verify every frame has an active color table before consuming `gif.frames`
+    for f in gif.frames {
+        let has_ct = f.local_color_table.is_some() || gif.screen.global_color_table.is_some()
+        if !has_ct {
+            return .None
+        }
+    }
     let sw = gif.screen.width.to_u64()
     let sh = gif.screen.height.to_u64()
     let canvas_len = sw * sh
@@ -1557,8 +1579,9 @@ priv fn optimize_rgba_nodisp(gif: GifFile, level: u8, keep_empty: bool) -> Optio
     let enc_scratch = LzwEncodeScratch.new()
     let out_frames: Vec<Frame> = Vec.with_capacity<Frame>(gif.frames.len())
     let max_shrink: u8 = if level >= 3 { 2u8 } else if level == 2 { 1u8 } else { 0u8 }
+    let in_frames = std.mem.take(mut gif.frames)
 
-    for frame in gif.frames {
+    for frame in move in_frames {
         let gce = gce_or_default(frame.gce, 0u8)
         let ct_ref: Option<ColorTable> = active_color_table(frame, gif.screen.global_color_table)
         let .Some(ct) = ct_ref else { return .None }
@@ -1659,19 +1682,32 @@ priv fn optimize_rgba_nodisp(gif: GifFile, level: u8, keep_empty: bool) -> Optio
         // Fast path: bbox did not shrink and frame is non-interlaced.
         // Avoids extract_rect_pixels, palette rebuild, and raw LZW re-encode completely!
         if min_x == fl && min_y == ft && bw == fw && bh == fh && !frame.interlaced {
-            let best_frame = copy_frame_with_gce(frame, 1u8, gce.user_input, gce.transparent_index, gce.delay_cs)
-            if level >= 2 {
-                if try_self_masked_lct(
+            let masked_opt: Option<Frame> = if level >= 2 {
+                try_self_masked_lct(
                     frame, indices, ct, canvas.view_of(), sw, sh,
                     gce.user_input, gce.transparent_index, gce.delay_cs, mut enc_scratch,
-                )? is .Some(mc) {
-                    best_frame = pick_smaller_frame(move best_frame, move mc)
-                }
+                )?
+            } else {
+                .None
             }
-            out_frames.push(best_frame)
             if !(level == 1u8 && gce.transparent_index.is_none() && ct_len == 256u64) {
                 composite_frame(mut canvas, sw, sh, frame, indices, .Some(clone_color_table(ct)), gce.transparent_index, false)
             }
+            let best_frame = match masked_opt {
+                .Some(mc) => {
+                    let orig_lct_sz: u64 = match frame.local_color_table {
+                        .Some(lct) => color_table_byte_len(lct),
+                        .None => 0u64,
+                    }
+                    if estimated_frame_size(mc) < 8u64 + orig_lct_sz + frame.image_data.raw_sub_blocks.len() {
+                        mc
+                    } else {
+                        move_frame_with_gce(move frame, 1u8, gce.user_input, gce.transparent_index, gce.delay_cs)
+                    }
+                },
+                .None => move_frame_with_gce(move frame, 1u8, gce.user_input, gce.transparent_index, gce.delay_cs),
+            }
+            out_frames.push(best_frame)
             continue
         }
 
@@ -1765,12 +1801,12 @@ priv fn try_optimize_disposed_independent(gif: GifFile, level: u8) -> Option<Gif
 /// Optimizes a GIF using changed bounding sub-rectangles (`level = 1`),
 /// transparency masking + trailing palette trim (`level = 2`), and
 /// multi-strategy candidate selection + palette compaction (`level = 3`).
-pub fn optimize_gif(gif: GifFile, level: u8, keep_empty: bool) -> GifFile fails { GifError } {
+pub fn optimize_gif(mut gif: GifFile, level: u8, keep_empty: bool) -> GifFile fails { GifError } {
     if level == 0 || gif.frames.is_empty() {
         return clone_gif_file(gif)
     }
     if can_use_indexed(gif) && all_frames_nodisp(gif) {
-        if optimize_indexed_nodisp(gif, level, keep_empty)? is .Some((fast_frames, g_used)) {
+        if optimize_indexed_nodisp(mut gif, level, keep_empty)? is .Some((fast_frames, g_used)) {
             let result = build_result_gif(gif, move clone_color_table_opt(gif.screen.global_color_table), move fast_frames)
             if level >= 2 {
                 compact_global_gct_if_smaller(mut result, g_used.view_of(), level >= 3)?
@@ -1778,7 +1814,7 @@ pub fn optimize_gif(gif: GifFile, level: u8, keep_empty: bool) -> GifFile fails 
             return result
         }
     } else if all_frames_nodisp(gif) {
-        if optimize_rgba_nodisp(gif, level, keep_empty)? is .Some(fast_res) {
+        if optimize_rgba_nodisp(mut gif, level, keep_empty)? is .Some(fast_res) {
             return fast_res
         }
     } else if try_optimize_disposed_independent(gif, level)? is .Some(fast_res) {
@@ -1888,13 +1924,13 @@ pub fn optimize_gif(gif: GifFile, level: u8, keep_empty: bool) -> GifFile fails 
 }
 
 /// Applies the requested `OptimizeMode` to `gif`.
-pub fn apply_optimize(gif: GifFile, mode: OptimizeMode, keep_empty: bool) -> GifFile fails { GifError } {
+pub fn apply_optimize(move gif: GifFile, mode: OptimizeMode, keep_empty: bool) -> GifFile fails { GifError } {
     match mode {
-        .None => clone_gif_file(gif),
+        .None => gif,
         .Unoptimize => unoptimize_gif(gif)?,
-        .Level1 => optimize_gif(gif, 1u8, keep_empty)?,
-        .Level2 => optimize_gif(gif, 2u8, keep_empty)?,
-        .Level3 => optimize_gif(gif, 3u8, keep_empty)?,
+        .Level1 => optimize_gif(mut gif, 1u8, keep_empty)?,
+        .Level2 => optimize_gif(mut gif, 2u8, keep_empty)?,
+        .Level3 => optimize_gif(mut gif, 3u8, keep_empty)?,
     }
 }
 
@@ -2053,7 +2089,7 @@ test "unoptimize and optimize preserve pixels with changed sub-rect" {
     assert unopt.frames[1].height == 8u16
     assert_canvases_equal(g, unopt)?
 
-    let opt1 = optimize_gif(g, 1u8, false)?
+    let opt1 = optimize_gif(mut clone_gif_file(g), 1u8, false)?
     assert opt1.frames.len() == 2
     assert opt1.frames[1].left == 2u16
     assert opt1.frames[1].top == 2u16
@@ -2064,11 +2100,11 @@ test "unoptimize and optimize preserve pixels with changed sub-rect" {
         .None => assert false,
     }
 
-    let opt1_keep = optimize_gif(g, 1u8, true)?
+    let opt1_keep = optimize_gif(mut clone_gif_file(g), 1u8, true)?
     assert opt1_keep.frames.len() == 3
     assert_canvases_equal(g, opt1_keep)?
-    assert_canvases_equal(g, optimize_gif(g, 2u8, true)?)?
-    assert_canvases_equal(g, optimize_gif(g, 3u8, true)?)?
+    assert_canvases_equal(g, optimize_gif(mut clone_gif_file(g), 2u8, true)?)?
+    assert_canvases_equal(g, optimize_gif(mut clone_gif_file(g), 3u8, true)?)?
 }
 
 test "optimize handles duplicate frame delay overflow (>65535)" {
@@ -2092,7 +2128,7 @@ test "optimize handles duplicate frame delay overflow (>65535)" {
         ],
         trailing_extensions: [],
     }
-    let opt1 = optimize_gif(g, 1u8, false)?
+    let opt1 = optimize_gif(mut clone_gif_file(g), 1u8, false)?
     assert opt1.frames.len() == 2
     assert_canvases_equal(g, opt1)?
 }
@@ -2125,9 +2161,9 @@ test "optimize handles uncovered clear rect after disposal=2 (bug #1)" {
         trailing_extensions: [],
     }
     assert_canvases_equal(g, unoptimize_gif(g)?)?
-    assert_canvases_equal(g, optimize_gif(g, 1u8, false)?)?
-    assert_canvases_equal(g, optimize_gif(g, 2u8, false)?)?
-    assert_canvases_equal(g, optimize_gif(g, 3u8, false)?)?
+    assert_canvases_equal(g, optimize_gif(mut clone_gif_file(g), 1u8, false)?)?
+    assert_canvases_equal(g, optimize_gif(mut clone_gif_file(g), 2u8, false)?)?
+    assert_canvases_equal(g, optimize_gif(mut clone_gif_file(g), 3u8, false)?)?
 }
 
 test "optimize preserves blank hold frame after disposal=2 (bug #2)" {
@@ -2152,7 +2188,7 @@ test "optimize preserves blank hold frame after disposal=2 (bug #2)" {
         ],
         trailing_extensions: [],
     }
-    let opt = optimize_gif(g, 1u8, false)?
+    let opt = optimize_gif(mut clone_gif_file(g), 1u8, false)?
     assert opt.frames.len() == 2
     assert_canvases_equal(g, opt)?
 }
@@ -2185,7 +2221,7 @@ test "optimize keeps (0,0) intact on non-merged 1x1 dummy frame (bug #3)" {
         ],
         trailing_extensions: [],
     }
-    assert_canvases_equal(g, optimize_gif(g, 1u8, false)?)?
-    assert_canvases_equal(g, optimize_gif(g, 2u8, true)?)?
-    assert_canvases_equal(g, optimize_gif(g, 3u8, true)?)?
+    assert_canvases_equal(g, optimize_gif(mut clone_gif_file(g), 1u8, false)?)?
+    assert_canvases_equal(g, optimize_gif(mut clone_gif_file(g), 2u8, true)?)?
+    assert_canvases_equal(g, optimize_gif(mut clone_gif_file(g), 3u8, true)?)?
 }

@@ -233,9 +233,9 @@ priv fn apply_transform_colormap(mut g: gif.GifFile, cmd_opt: Option<str>) needs
 
 priv fn run_post_ops(move g: gif.GifFile, opts: cli.Options, cmap: Option<gif.ColorTable>) -> gif.GifFile needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { cli.CliError, gif.GifError } {
     cli.apply_change_colors(mut g, opts.change_colors.view_of())
-    let cur = gif.apply_transforms(g, opts.transform, opts.color_method, opts.dither)?
+    let cur = gif.apply_transforms(mut g, opts.transform, opts.color_method, opts.dither)?
     let cur2 = match cmap {
-        .Some(cm) => gif.apply_use_colormap(cur, cm, opts.use_exact_colormap, opts.dither, opts.gamma)?,
+        .Some(cm) => gif.apply_use_colormap(move cur, cm, opts.use_exact_colormap, opts.dither, opts.gamma)?,
         .None => match opts.colors {
             .Some(n) => gif.reduce_gif_colors(cur, n, opts.dither, opts.color_method)?,
             .None => cur,
@@ -246,7 +246,7 @@ priv fn run_post_ops(move g: gif.GifFile, opts: cli.Options, cmap: Option<gif.Co
         .Some(l) if l > 0u64 => gif.apply_lossy(cur2, l)?,
         _ => cur2,
     }
-    gif.apply_optimize(cur3, opts.optimize, opts.keep_empty)?
+    gif.apply_optimize(move cur3, opts.optimize, opts.keep_empty)?
 }
 
 priv fn prepare_explode_frames(
@@ -270,11 +270,22 @@ priv fn prepare_explode_frames(
         }
         let s = cli.apply_single_frame(source_gif, fi, edits, comments, edit_opts)?
         let final_s = if opt_mode != .None && opt_mode != .Unoptimize {
-            gif.apply_optimize(s, opt_mode, keep_empty)?
+            gif.apply_optimize(move s, opt_mode, keep_empty)?
         } else {
             s
         }
         prepared.push((out_path, gif.encode_gif_ex(final_s, careful)))
+    }
+}
+
+priv fn write_gif_stream(path: Option<str>, move out_gif: gif.GifFile, careful: bool) -> () needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    match path {
+        .Some(p) if p != "-" => {
+            let fd = std.sys.Fs.open(p, std.sys.OpenHow.Truncate)?
+            defer { std.sys.Fs.close_quiet(move fd) }
+            gif.write_gif_to_fd(move out_gif, careful, fd)?
+        },
+        _ => gif.write_gif_to_stdout(move out_gif, careful)?,
     }
 }
 
@@ -518,15 +529,16 @@ priv fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.
         .Some(.Explode) => run_explode(decoded_gifs.view_of(), inputs_spec.view_of(), action_gifs.view_of(), opts, cmap, false),
         .Some(.ExplodeByName) => run_explode(decoded_gifs.view_of(), inputs_spec.view_of(), action_gifs.view_of(), opts, cmap, true),
         _ => {
-            let encoded = try {
-                build_and_encode(decoded_gifs.view_of(), inputs_spec.view_of(), action_gifs.view_of(), opts, cmap)?
+            let out_gif = try {
+                let base = cli.apply_ops_owned(move decoded_gifs, inputs_spec.view_of(), move action_gifs, opts)?
+                run_post_ops(move base, opts, cmap)?
             } catch {
                 cli.CliError { msg } => return die(msg),
                 e => return die(e.message()),
             }
             verbose_log(opts.verbose, "writing ", opts.output_path ?? "<stdout>")
             try {
-                write_output(opts.output_path, encoded)?
+                write_gif_stream(opts.output_path, move out_gif, opts.careful)?
                 0u8
             } catch {
                 e => die_io("", e),

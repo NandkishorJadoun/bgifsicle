@@ -588,6 +588,58 @@ priv fn finalize_gif(
     }
 }
 
+/// Ownership-taking variant of `apply_ops_with_actions`.
+/// Moves frames directly without cloning on the common single-input, no-selection, no-action path.
+pub fn apply_ops_owned(
+    move inputs: Vec<bgifsicle.gif.GifFile>,
+    specs: [InputSpec],
+    move action_gifs: Vec<Vec<bgifsicle.gif.GifFile>>,
+    opts: Options,
+) -> bgifsicle.gif.GifFile fails { CliError } {
+    if inputs.is_empty() {
+        fail CliError { msg: "no input GIF files" }
+    }
+    let single_no_sel = inputs.len() == 1u64
+        && opts.actions.is_empty()
+        && (specs.is_empty() || specs[0].frame_specs.is_empty())
+    if !single_no_sel {
+        return apply_ops_with_actions(inputs.view_of(), specs, action_gifs.view_of(), opts)?
+    }
+    let .Ok(g) = try inputs.pop() else { fail CliError { msg: "no input GIF files" } }
+    let out_version = g.version
+    let out_gct = bgifsicle.gif.clone_color_table_opt(g.screen.global_color_table)
+    let max_w: u16 = g.screen.width
+    let max_h: u16 = g.screen.height
+    let out_loop: bgifsicle.gif.LoopCount = if opts.set_loop { opts.loop_count } else { g.loop_count }
+    let base_edits = if specs.is_empty() { opts.edits } else { specs[0].edits }
+    let out_frames = std.mem.take(mut g.frames)
+    let fi: u64 = 0u64
+    for frame in mut out_frames {
+        apply_frame_edits(mut frame, out_gct, base_edits)?
+        if fi == 0u64 && !specs.is_empty() {
+            if specs[0].name is .Some(nm) {
+                set_frame_name(mut frame, nm)
+            }
+            if !specs[0].comments.is_empty() {
+                prepend_frame_comments(mut frame, specs[0].comments.view_of())
+            }
+            if !specs[0].extensions.is_empty() {
+                prepend_frame_extensions(mut frame, specs[0].extensions.view_of())
+            }
+        }
+        expand_bounds(frame.width, frame.height, frame.left, frame.top, mut max_w, mut max_h)
+        fi = fi + 1u64
+    }
+    let te = effective_trailing_edits(specs, 0u64, opts.edits)
+    let out_trailing: Vec<bgifsicle.gif.ExtensionBlock> = []
+    for ext in move g.trailing_extensions {
+        if should_keep_extension(ext, te) {
+            out_trailing.push(move ext)
+        }
+    }
+    finalize_gif(out_version, g.screen, move out_gct, out_loop, move out_frames, move out_trailing, max_w, max_h, opts)?
+}
+
 /// Applies frame selection, multi-file merging (with GCT->LCT promotion and
 /// max screen expansion), ordered frame-change actions, and metadata edits.
 pub fn apply_ops_with_actions(

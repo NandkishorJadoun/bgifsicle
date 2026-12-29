@@ -812,7 +812,7 @@ priv fn rotate_u8(src: [u8], w: u64, h: u64, deg: u16) -> (Vec<u8>, u64, u64) {
 /// directly in `u8` index space without full-screen canvas compositing.
 /// Mathematically exact for all disposal modes (0..3) and both GCT and LCT frames.
 @overflow(wrap)
-priv fn try_transform_subrects_direct(gif: GifFile, spec: TransformSpec) -> Option<GifFile> fails { GifError } {
+priv fn try_transform_subrects_direct(mut gif: GifFile, spec: TransformSpec) -> Option<GifFile> fails { GifError } {
     let sw = gif.screen.width.to_u64()
     let sh = gif.screen.height.to_u64()
     let cur_sw = sw
@@ -852,8 +852,9 @@ priv fn try_transform_subrects_direct(gif: GifFile, spec: TransformSpec) -> Opti
     let enc_scratch = LzwEncodeScratch.new()
     let dec_out: Vec<u8> = []
     let out_frames: Vec<Frame> = Vec.with_capacity<Frame>(gif.frames.len())
+    let in_frames = std.mem.take(mut gif.frames)
 
-    for frame in gif.frames {
+    for frame in move in_frames {
         let fl = frame.left.to_u64()
         let ft = frame.top.to_u64()
         let fw = frame.width.to_u64()
@@ -1145,7 +1146,7 @@ priv fn try_resize_subrects_direct(
 }
 
 /// Computes the union opaque bounding box across all frame sub-rectangles without full-screen RGBA expansion.
-priv fn try_crop_transparency_subrects(gif: GifFile, spec: TransformSpec) -> Option<GifFile> fails { GifError } {
+priv fn try_crop_transparency_subrects(mut gif: GifFile, spec: TransformSpec) -> Option<GifFile> fails { GifError } {
     let sw = gif.screen.width.to_u64()
     let sh = gif.screen.height.to_u64()
     if sw == 0u64 || sh == 0u64 {
@@ -1251,12 +1252,12 @@ priv fn try_crop_transparency_subrects(gif: GifFile, spec: TransformSpec) -> Opt
         resize_method: spec.resize_method,
         resize_colors: .None,
     }
-    try_transform_subrects_direct(gif, sub_spec)?
+    try_transform_subrects_direct(mut gif, sub_spec)?
 }
 
 /// Applies crop, crop-transparency, flip, rotate, and resize/scale to `gif`.
 pub fn apply_transforms(
-    gif: GifFile,
+    mut gif: GifFile,
     spec: TransformSpec,
     color_method: ColorMethod,
     dither: bool,
@@ -1273,10 +1274,10 @@ pub fn apply_transforms(
     // Direct sub-rect u8 fast path for crop / crop-transparency / flip / rotate (no canvas compositing!)
     if !has_resize && spec.resize_colors.is_none() {
         if spec.crop_transparency {
-            if try_crop_transparency_subrects(gif, spec)? is .Some(fast_res) {
+            if try_crop_transparency_subrects(mut gif, spec)? is .Some(fast_res) {
                 return fast_res
             }
-        } else if try_transform_subrects_direct(gif, spec)? is .Some(fast_res) {
+        } else if try_transform_subrects_direct(mut gif, spec)? is .Some(fast_res) {
             return fast_res
         }
     }
@@ -1614,7 +1615,7 @@ test "apply_transforms crops transparent borders across frames" {
     }
     let spec = TransformSpec.default()
     spec.crop_transparency = true
-    let out = apply_transforms(g, spec, .MedianCut, false)?
+    let out = apply_transforms(mut g, spec, .MedianCut, false)?
     assert out.screen.width == 2u16
     assert out.screen.height == 2u16
 }
