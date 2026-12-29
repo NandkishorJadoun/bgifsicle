@@ -33,7 +33,16 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang gifsicle
+          sudo apt-get install -y --no-install-recommends clang gifsicle binaryen
+          if ! command -v wasm-ld-22 >/dev/null 2>&1 && ! command -v wasm-ld-23 >/dev/null 2>&1; then
+            if ! sudo apt-get install -y --no-install-recommends lld-22; then
+              codename="$(. /etc/os-release && echo "$VERSION_CODENAME")"
+              curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc >/dev/null
+              echo "deb http://apt.llvm.org/${codename}/ llvm-toolchain-${codename}-22 main" | sudo tee /etc/apt/sources.list.d/llvm-22.list >/dev/null
+              sudo apt-get update
+              sudo apt-get install -y --no-install-recommends lld-22
+            fi
+          fi
 
       - name: Cache gifsicle (macOS)
         if: runner.os == 'macOS'
@@ -108,3 +117,15 @@ jobs:
       - name: Performance regression check vs gifsicle
         if: matrix.primary
         run: python3 tests/perf_bench.py --stat min --min-ratio 1.10
+
+      - name: Setup Node.js for WASM npm package tests
+        if: matrix.primary
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Build WASM & test npm package
+        if: matrix.primary
+        run: |
+          bash ./npm/scripts/build-wasm.sh
+          cd npm && npm test

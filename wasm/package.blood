@@ -1,0 +1,16 @@
+Package {
+    name: "bgifsicle_wasm"
+    version: "1.0.0"
+    deps: [
+        Dep {
+            name: "bgifsicle"
+            source: .Path { path: ".." }
+        }
+    ]
+    ffi: Ffi {
+        symbols: ["bgifsicle_run", "bgifsicle_run_multi"]
+        common: Link {
+            ld_flags: ["--export-memory"]
+        }
+    }
+}

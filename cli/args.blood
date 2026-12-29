@@ -1184,7 +1184,7 @@ pub fn parse_args(args: [str]) -> Options fails { CliError } {
 }
 
 pub fn help_text() -> str {
-    "bgifsicle 0.1.0 - GIF inspection and lossless editing in Blood
+    "bgifsicle 1.0.0 - GIF inspection and lossless editing in Blood
 
 Usage: bgifsicle [OPTION | FILE | FRAME]...
 

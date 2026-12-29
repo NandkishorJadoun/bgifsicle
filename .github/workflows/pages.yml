@@ -1,0 +1,101 @@
+name: Pages
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "docs/**"
+      - "npm/**"
+      - "wasm/**"
+      - "gif/**"
+      - "cli/**"
+      - "benchmarks/**"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+env:
+  BLOOD_VERSION: "0.0.23"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang binaryen
+          if ! command -v wasm-ld-22 >/dev/null 2>&1 && ! command -v wasm-ld-23 >/dev/null 2>&1; then
+            if ! sudo apt-get install -y --no-install-recommends lld-22; then
+              codename="$(. /etc/os-release && echo "$VERSION_CODENAME")"
+              curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc >/dev/null
+              echo "deb http://apt.llvm.org/${codename}/ llvm-toolchain-${codename}-22 main" | sudo tee /etc/apt/sources.list.d/llvm-22.list >/dev/null
+              sudo apt-get update
+              sudo apt-get install -y --no-install-recommends lld-22
+            fi
+          fi
+
+      - name: Cache Blood toolchain
+        id: cache-blood
+        uses: actions/cache@v6.1.0
+        with:
+          path: ~/.blood
+          key: blood-linux-x86_64-${{ env.BLOOD_VERSION }}
+
+      - name: Install Blood toolchain
+        if: steps.cache-blood.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$HOME/.blood"
+          gh release download "v${BLOOD_VERSION}" \
+            --repo anomalyco/blood \
+            --pattern "blood-${BLOOD_VERSION}-linux-x86_64.tar.gz" \
+            --dir /tmp
+          tar -xzf "/tmp/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz" -C "$HOME/.blood"
+          rm -f "/tmp/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+
+      - name: Add Blood to PATH
+        run: echo "$HOME/.blood" >> "$GITHUB_PATH"
+
+      - name: Build WASM
+        run: bash ./npm/scripts/build-wasm.sh
+
+      - name: Assemble Pages artifact
+        run: |
+          rm -rf _site
+          mkdir -p _site/npm _site/benchmarks
+          cp docs/index.html _site/index.html
+          cp -r npm/dist _site/npm/dist
+          cp npm/bgifsicle.wasm _site/npm/bgifsicle.wasm
+          cp benchmarks/results.json _site/benchmarks/results.json
+
+      - name: Setup Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

@@ -1,0 +1,65 @@
+{
+  "name": "bgifsicle",
+  "version": "1.0.0",
+  "description": "Fast, standalone WebAssembly GIF optimizer, resizer, and inspector (from-scratch rewrite of gifsicle in Blood)",
+  "license": "MIT",
+  "type": "module",
+  "main": "./dist/node.js",
+  "browser": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "browser": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      },
+      "types": "./dist/node.d.ts",
+      "default": "./dist/node.js"
+    },
+    "./browser": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./wasm": "./bgifsicle.wasm",
+    "./package.json": "./package.json"
+  },
+  "bin": {
+    "bgifsicle": "./dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "bgifsicle.wasm",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build:wasm": "bash ./scripts/build-wasm.sh",
+    "test": "node --test ./test/bgifsicle.test.mjs",
+    "test:bun": "bun test ./test/bgifsicle.test.mjs",
+    "prepublishOnly": "npm test"
+  },
+  "keywords": [
+    "gif",
+    "gifsicle",
+    "wasm",
+    "webassembly",
+    "optimize",
+    "compress",
+    "resize",
+    "lossy",
+    "animation",
+    "blood"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/NandkishorJadoun/bgifsicle.git",
+    "directory": "npm"
+  },
+  "homepage": "https://github.com/NandkishorJadoun/bgifsicle#readme",
+  "bugs": {
+    "url": "https://github.com/NandkishorJadoun/bgifsicle/issues"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

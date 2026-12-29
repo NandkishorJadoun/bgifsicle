@@ -7,3 +7,5 @@
 *.o
 *.obj
 /bgifsicle
+/npm/bgifsicle.wasm
+/npm/node_modules/

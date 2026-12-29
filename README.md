@@ -1,8 +1,29 @@
 # bgifsicle
 
-A from-scratch rewrite of [gifsicle](https://www.lcdf.org/gifsicle/) in [Blood](https://blood-lang.org), the systems programming language.
+A from-scratch rewrite of [gifsicle](https://www.lcdf.org/gifsicle/) in [Blood](https://blood-lang.org), shipped as both a native CLI binary and a standalone zero-import WebAssembly npm package.
 
-> **Status: v1 implemented.** `bgifsicle` includes a pure-Blood GIF87a/GIF89a codec, LZW encoder/decoder, `gifsicle`-compatible CLI for inspection and lossless metadata/frame editing, unit tests, differential tests, and a CI perf regression gate against `gifsicle 1.96`.
+[![CI](https://github.com/NandkishorJadoun/bgifsicle/actions/workflows/ci.yml/badge.svg)](https://github.com/NandkishorJadoun/bgifsicle/actions/workflows/ci.yml)
+[![npm](https://img.shields.io/npm/v/bgifsicle.svg)](https://www.npmjs.com/package/bgifsicle)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
+> **Status: v1.0.0.** Pure-Blood GIF87a/GIF89a codec, LZW encoder/decoder, `gifsicle`-compatible CLI, standalone WASM package (`npm/`), unit tests (`26`), npm/WASM tests (`7`), differential tests (`82`), and CI perf regression gates against `gifsicle 1.96`.
+
+## Quick start
+
+### npm / WebAssembly (Node.js, Bun, Deno, browsers)
+
+```sh
+npm install bgifsicle
+```
+
+```js
+import { optimizeAsync, infoAsync } from "bgifsicle";
+
+const optimized = await optimizeAsync(gifBytes, { level: 3, lossy: 30, resizeWidth: 400 });
+console.log(await infoAsync(optimized));
+```
+
+Standalone `bgifsicle.wasm` is **~281 KB raw / ~128 KB gzipped** with **zero WASM imports** (no WASI shim or Emscripten runtime). See [`npm/README.md`](npm/README.md) for browser, sync, merge, and CLI usage.
 
 ## Why
 
@@ -81,20 +102,46 @@ Requires [Blood](https://github.com/anomalyco/blood) `0.0.23` or newer and Clang
 export PATH="$HOME/.blood/bin:$PATH"
 
 blood check           # typecheck and verify
-blood test            # run the unit test suite (25 tests)
+blood test            # run the unit test suite (26 tests)
 blood lint --dead --entry bgifsicle.main # lint and dead-code check
 blood build           # build the bgifsicle binary
 blood build --release # build an optimized release binary
+bash ./npm/scripts/build-wasm.sh # build standalone npm/bgifsicle.wasm
+(cd npm && npm test)  # run npm/WASM tests (Node)
 ```
 
-Run differential checks against `gifsicle 1.96` on the fixtures in [`tests/fixtures/`](tests/fixtures/README.md) and the deterministic perf regression gate (CI enforces `--stat min --min-ratio 1.10` on `--release --opt 3`):
+Run differential checks against `gifsicle 1.96` on the fixtures in [`tests/fixtures/`](tests/fixtures/README.md), the deterministic perf regression gate (CI enforces `--stat min --min-ratio 1.10` on `--release --opt 3`), and the reproducible showcase benchmark (`benchmarks/run.mjs`):
 
 ```sh
 ./tests/diff_test.sh
 python3 tests/perf_bench.py --stat min --min-ratio 1.10
+node benchmarks/run.mjs
 ```
 
-## Performance vs `gifsicle 1.96`
+## Performance vs `gifsicle`
+
+### Reproducible showcase (`benchmarks/run.mjs`, 4 synthetic fixtures, min of 5 paired runs)
+
+Measured on Linux x64 (Node `v26.15.1`, `LCDF Gifsicle 1.96`, `gifsicle-wasm-browser 1.5.19`). Reproduce locally with `node benchmarks/run.mjs` (or open [`docs/index.html`](docs/index.html) over HTTP for interactive charts + live WASM playground):
+
+| Comparison | Bundle / Binary | Faster workloads | Geomean speedup |
+| --- | ---: | ---: | ---: |
+| **WASM** (`bgifsicle.wasm` vs `gifsicle-wasm-browser`) | **281 KB / 128 KB gz** vs 342 KB / 145 KB gz | **27 / 28** | **5.32×** |
+| **Native** (`bgifsicle --opt 3` vs `gifsicle 1.96`) | 914 KB vs 216 KB | **25 / 28** | **1.64×** |
+
+| Operation | Native vs `gifsicle 1.96` | WASM vs `gifsicle-wasm-browser` |
+| --- | ---: | ---: |
+| `passthrough` | **3.01×** (4/4) | **38.16×** (4/4) |
+| `-O1` | **1.77×** (4/4) | **8.42×** (4/4) |
+| `-O2` | **1.96×** (4/4) | **6.27×** (4/4) |
+| `-O3` | **2.00×** (4/4) | **7.18×** (4/4) |
+| `--resize-width 200` | **1.59×** (4/4) | **2.32×** (4/4) |
+| `--colors 64` | **1.16×** (4/4) | **2.55×** (4/4) |
+| `--lossy=40` | 0.82× (1/4) | **1.41×** (3/4) |
+
+> **WASM note:** Both WASM modules ran in-process without Worker spawn overhead. `gifsicle-wasm-browser` re-initializes Emscripten + virtual FS on each call, while `bgifsicle` stays instantiated once with zero imports.
+
+### Real-world corpus (native `bgifsicle` vs `gifsicle 1.96`)
 
 Paired (interleaved) end-to-end benchmarks comparing `bgifsicle` (`BLOOD_CPU=native blood build --release --opt 3`) against `/usr/bin/gifsicle 1.96` across **24 varied real-world GIFs** (407 B to 1.13 MB: static, grayscale, 5bpp, interlaced, transparent, GCT and multi-LCT, `disposal=asis/background/previous`, wide banners, terminal screencasts, and up to 380 frames; 5 runs each after warmup for `<500 KB`, 3 runs for `>=500 KB` and extra flags):
 
@@ -147,7 +194,13 @@ Measured on Linux x86_64.
 
 | Path | Purpose |
 | --- | --- |
-| `package.blood` | Blood package manifest and entry point |
+| `package.blood` | Blood package manifest (`1.0.0`) and CLI entry point |
+| `workspace.blood` | Blood workspace manifest (`[".", "wasm"]`) |
+| `wasm/` | Standalone `wasm32-unknown-unknown` `@export` bridge (`bgifsicle_wasm`) |
+| `npm/` | Zero-dependency npm package (`bgifsicle`) with ESM, types, CLI, and tests |
+| `benchmarks/` | Reproducible native + WASM showcase benchmark (`run.mjs`, `results.json`) |
+| `docs/index.html` | Interactive GitHub Pages demo and benchmark showcase |
+| `CHANGELOG.md` | Release history |
 | `main.blood` | CLI entrypoint wiring stdin/stdout/file I/O and modes (`-m`, `-b`, `-e`) |
 | `gif/types.blood` | Core GIF structs, enums, errors, name/comment extension and sub-block helpers |
 | `gif/lzw.blood` | Pure-Blood LSB-first LZW decoder and encoder |
@@ -162,7 +215,9 @@ Measured on Linux x86_64.
 | `tests/diff_test.sh` | Differential test script against `/usr/bin/gifsicle` |
 | `tests/perf_bench.py` | Deterministic paired perf regression benchmark against `/usr/bin/gifsicle` (run in CI) |
 | `tests/fixtures/` | Committed deterministic `.gif` fixtures for differential tests |
-| `.github/workflows/ci.yml` | CI workflow (Linux & macOS: `test`, `--opt 3` build/size, `diff_test.sh`; Linux only: dead-code lint, `perf_bench.py`) |
+| `.github/workflows/ci.yml` | CI workflow (Linux & macOS: `test`, `--opt 3` build/size, `diff_test.sh`; Linux only: dead-code lint, `perf_bench.py`, WASM + npm tests) |
+| `.github/workflows/pages.yml` | GitHub Pages workflow building WASM and deploying `docs/index.html` + live playground |
+| `.github/workflows/release.yml` | Tag-triggered GitHub Release + npm OIDC Trusted Publishing workflow |
 
 ## License
 
