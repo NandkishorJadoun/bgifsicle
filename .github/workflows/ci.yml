@@ -10,6 +10,7 @@ permissions:
 
 env:
   BLOOD_VERSION: "0.0.23"
+  GIFSICLE_VERSION: "1.96"
 
 jobs:
   check-test-build:
@@ -34,9 +35,28 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends clang gifsicle
 
-      - name: Install system dependencies (macOS)
+      - name: Cache gifsicle (macOS)
         if: runner.os == 'macOS'
-        run: brew install gifsicle
+        id: cache-gifsicle
+        uses: actions/cache@v6.1.0
+        with:
+          path: ~/.gifsicle
+          key: gifsicle-macos-arm64-${{ env.GIFSICLE_VERSION }}
+
+      - name: Build gifsicle from source (macOS)
+        if: runner.os == 'macOS' && steps.cache-gifsicle.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL "https://www.lcdf.org/gifsicle/gifsicle-${GIFSICLE_VERSION}.tar.gz" -o /tmp/gifsicle.tar.gz
+          tar -xzf /tmp/gifsicle.tar.gz -C /tmp
+          cd "/tmp/gifsicle-${GIFSICLE_VERSION}"
+          ./configure --prefix="$HOME/.gifsicle" --disable-gifview
+          make -j"$(sysctl -n hw.ncpu)"
+          make install
+          rm -rf /tmp/gifsicle.tar.gz "/tmp/gifsicle-${GIFSICLE_VERSION}"
+
+      - name: Add gifsicle to PATH (macOS)
+        if: runner.os == 'macOS'
+        run: echo "$HOME/.gifsicle/bin" >> "$GITHUB_PATH"
 
       - name: Cache Blood toolchain
         id: cache-blood
