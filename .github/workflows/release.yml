@@ -10,7 +10,7 @@ permissions:
   id-token: write
 
 env:
-  BLOOD_VERSION: "0.0.23"
+  BLOOD_VERSION: "0.0.27"
 
 jobs:
   build-and-publish:
