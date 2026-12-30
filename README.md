@@ -96,7 +96,7 @@ bgifsicle a.gif b.gif -o merged.gif
 
 ## Development
 
-Requires [Blood](https://github.com/anomalyco/blood) `0.0.23` or newer and Clang 16+.
+Requires [Blood](https://github.com/anomalyco/blood) `0.0.27` or newer and Clang 16+.
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
