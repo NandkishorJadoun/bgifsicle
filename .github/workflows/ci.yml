@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 env:
-  BLOOD_VERSION: "0.0.27"
+  BLOOD_VERSION: "0.0.28"
   GIFSICLE_VERSION: "1.96"
 
 jobs:
@@ -22,6 +22,9 @@ jobs:
           - os: ubuntu-latest
             blood_target: linux-x86_64
             primary: true
+          - os: ubuntu-24.04-arm
+            blood_target: linux-arm64
+            primary: false
           - os: macos-latest
             blood_target: macos-arm64
             primary: false
